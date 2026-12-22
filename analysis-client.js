@@ -44,12 +44,24 @@
       return null;
     }
     const scenario = options.scenario || null;
-    if (state.status === 'awaiting_model' && state.request && state.request.lat === lat && state.request.lon === lng && Boolean(state.request.scenario) === Boolean(scenario)) return null;
+    /* Extraction hand-off: after an extraction the extractor passes
+     * {extracted_values, bundle}; Refresh/place-select pass nothing, so
+     * fall back to the last bundle in this browser when it matches the
+     * requested point. Without date+extracted_values the backend
+     * defaults to 2025-12-15 median-conditioned scores (stale UI). */
+    const bundle = options.bundle || window.LUPUS_LAST_BUNDLE || null;
+    const bundlePoint = bundle && (bundle.area || bundle.point || bundle.location) || null;
+    const bundleMatches = !bundlePoint || !Number.isFinite(Number(bundlePoint.lat)) || (Math.abs(Number(bundlePoint.lat) - lat) < 0.01 && Math.abs(Number(bundlePoint.lng ?? bundlePoint.lon) - lng) < 0.01);
+    const extractedValues = options.extracted_values || (bundleMatches ? (window.LUPUS_EXTRACTED_VALUES || null) : null);
+    const date = options.date || location?.date || (bundleMatches && bundle && bundle.dates && (bundle.dates.end || bundle.dates.start)) || null;
+    if (!extractedValues && state.status === 'awaiting_model' && state.request && state.request.lat === lat && state.request.lon === lng && Boolean(state.request.scenario) === Boolean(scenario)) return null;
     state.status = 'awaiting_model'; state.error = null;
     state.request = {
       lat, lon: lng, name: location?.name || 'Selected location',
       requested_at: new Date().toISOString(),
-      scenario
+      scenario,
+      ...(date ? { date } : {}),
+      ...(extractedValues ? { extracted_values: extractedValues } : {})
     };
     emit('cortex:analysis-request', { ...state.request });
     emit('cortex:analysis-state', { ...state });

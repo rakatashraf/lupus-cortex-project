@@ -1770,9 +1770,11 @@
          * only (point); the second arg is additive and ignored by old
          * implementations. window.LUPUS_EXTRACTED_VALUES carries the
          * same values for implementations that read it directly. */
+        var bundle = lastBundle || window.LUPUS_LAST_BUNDLE || null;
         window.CortexAnalysis.request(point, {
+          date: bundle && bundle.dates ? (bundle.dates.end || bundle.dates.start) : null,
           extracted_values: window.LUPUS_EXTRACTED_VALUES || null,
-          bundle: lastBundle || window.LUPUS_LAST_BUNDLE || null
+          bundle: bundle
         });
         return true;
       }
