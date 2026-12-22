@@ -809,6 +809,34 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
     return result
 
 
+def _unavailable_component(cid: str, note: str) -> dict:
+    """Schema-shaped unavailable result (analysis must render, not 500)."""
+    name, unit, direction = CANONICAL_META.get(cid, (cid, "", "context_dependent"))
+    return {
+        "id": cid, "name": name, "value": None, "unit": unit,
+        "score": None, "label": score_label(None),
+        "availability": "unavailable",
+        "reference": {"threshold_low": None, "threshold_high": None,
+                      "source": None, "basis": None},
+        "note": note,
+        "model_version": MODEL_VERSION,
+    }
+
+
+def _safe_component_result(cid: str, lat: float, lon: float, date: str,
+                           c15_value: float | None = None) -> dict:
+    """One component failing (model file, stats, LSTM) must not sink
+    the whole report: it is reported unavailable with the reason and
+    every other component still renders its median-conditioned score."""
+    try:
+        return _component_result(cid, lat, lon, date, c15_value=c15_value)
+    except Exception as e:  # noqa: BLE001 - resilience by design
+        return _unavailable_component(
+            cid, f"Component computation failed ({type(e).__name__}: {e}); "
+                 "reported unavailable, never invented. Other components "
+                 "use the median-conditioned fallback.")
+
+
 def _data_quality_notes(n_avail: int, present: list[str]) -> list[str]:
     """Honest disclosure notes for every report."""
     below, no_val = _validation_summary()
@@ -896,15 +924,17 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
     report["time"] = {"analysis_utc": now, "analyzed_at": now,
                       "observation_period": "2015-01-01 to 2025-12-31"}
 
-    # C15 first: C16 derives from its prediction.
-    c15 = _component_result("C15", lat, lon, date)
+    # C15 first: C16 derives from its prediction. Every component is
+    # guarded: partial failure renders unavailable rows + the scores
+    # that did compute (median-conditioned), never a hard error.
+    c15 = _safe_component_result("C15", lat, lon, date)
     c15_value = c15["value"] if c15["availability"] == "available" else None
     comps = {}
     for cid in CANONICAL_COMPONENTS:
-        comps[cid] = c15 if cid == "C15" else _component_result(cid, lat, lon, date)
+        comps[cid] = c15 if cid == "C15" else _safe_component_result(cid, lat, lon, date)
     # Derived-only extras (not canonical components).
-    comps["C14"] = _component_result("C14", lat, lon, date)
-    comps["C16"] = _component_result("C16", lat, lon, date, c15_value=c15_value)
+    comps["C14"] = _safe_component_result("C14", lat, lon, date)
+    comps["C16"] = _safe_component_result("C16", lat, lon, date, c15_value=c15_value)
     report["components"] = comps
 
     n_avail = sum(1 for cid in CANONICAL_COMPONENTS
@@ -922,7 +952,25 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
     index_details = {}
     for ikey in INDICES:
         idef = INDEX_DEFS[ikey]
-        detail = build_index_detail(ikey, idef, comps, lat, lon)
+        try:
+            detail = build_index_detail(ikey, idef, comps, lat, lon)
+        except Exception as e:  # noqa: BLE001 - one index must not sink the report
+            detail = {
+                "score": None, "label": "Unavailable", "status": "unavailable",
+                "components": [{"id": cid,
+                                "name": comps.get(cid, {}).get("name", cid),
+                                "value": comps.get(cid, {}).get("value"),
+                                "unit": comps.get(cid, {}).get("unit"),
+                                "score": comps.get(cid, {}).get("score"),
+                                "label": comps.get(cid, {}).get("label"),
+                                "availability": comps.get(cid, {}).get(
+                                    "availability", "unavailable"),
+                                "note": comps.get(cid, {}).get("note")}
+                               for cid in idef["components"]],
+                "warnings": [], "interventions": [], "examples": [],
+                "prediction": None,
+                "error": f"Index detail failed ({type(e).__name__}: {e})",
+            }
         index_details[ikey] = detail
         indices[ikey] = {
             "key": ikey,
@@ -963,7 +1011,13 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
         hwi_label = score_label(hwi)
     else:
         hwi_label = "Unavailable"
-    hwi_detail = build_hwi_detail(hwi, hwi_label, indices, HWI_WEIGHTS)
+    try:
+        hwi_detail = build_hwi_detail(hwi, hwi_label, indices, HWI_WEIGHTS)
+    except Exception as e:  # noqa: BLE001 - HWI score itself already computed
+        hwi_detail = {"score": hwi, "label": hwi_label,
+                      "error": f"HWI detail failed ({type(e).__name__}: {e})"}
+    hwi_detail.setdefault("score", hwi)
+    hwi_detail.setdefault("label", hwi_label)
     hwi_detail["weight_coverage_pct"] = coverage_pct
     hwi_detail["available_indices"] = available_indices
     hwi_detail["missing_indices"] = missing_indices
@@ -973,7 +1027,7 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
     # Warnings aggregated from index details (naming specific components).
     warnings = []
     for ikey, detail in index_details.items():
-        for w in detail["warnings"]:
+        for w in detail.get("warnings") or []:
             warnings.append({
                 "severity": w["severity"],
                 "index": ikey,
@@ -992,19 +1046,19 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
     agg = {"individual": [], "community": [], "industrial": [], "government": []}
     for ikey, detail in index_details.items():
         for level in agg:
-            for item in detail["interventions"].get(level, []):
+            for item in (detail.get("interventions") or {}).get(level, []):
                 agg[level].append(f"[{ikey}] {item}")
     report["recommendations"] = agg
 
     # Detailed examples aggregated.
     all_examples = []
     for ikey, detail in index_details.items():
-        for ex in detail.get("examples", []):
+        for ex in detail.get("examples") or []:
             all_examples.append({"index": ikey, **ex})
     report["case_studies"] = all_examples
 
     # Predictions per index.
-    report["index_predictions"] = {k: v["prediction"] for k, v in index_details.items()}
+    report["index_predictions"] = {k: v.get("prediction") for k, v in index_details.items()}
 
     report["analysis"] = {
         "summary": f"HWI {hwi} ({hwi_label}) at {name}. "
@@ -1054,7 +1108,68 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
 
     errors = validate_report(report)
     if errors:
-        raise RuntimeError(f"Report validation failed: {errors}")
+        # Render what computed (partial extraction / partial models)
+        # with the validation problems disclosed, instead of a 500.
+        report["data_quality"]["notes"] = list(
+            report["data_quality"].get("notes") or []) + [
+            "Report validation problems (scores shown are the ones that "
+            f"computed): {errors}"]
+        report["validation_errors"] = errors
+    return report
+
+
+def _degraded_report(lat: float, lon: float, name: str, date: str,
+                     error: Exception) -> dict:
+    """Last-resort schema-shaped report when report building itself
+    fails: every component explicitly unavailable, no invented score,
+    HTTP 200 so the dashboard renders the honest state."""
+    report = report_skeleton()
+    report["analysis_id"] = f"lc-{uuid.uuid4().hex[:12]}"
+    report["model_version"] = MODEL_VERSION
+    report["location"] = {"lat": lat, "lon": lon, "name": name}
+    now = datetime.now(timezone.utc).isoformat()
+    report["time"] = {"analysis_utc": now, "analyzed_at": now,
+                      "observation_period": "2015-01-01 to 2025-12-31"}
+    note = (f"Analysis degraded ({type(error).__name__}: {error}); "
+            "no score invented. Retry when the model service is healthy.")
+    report["components"] = {
+        cid: _unavailable_component(cid, note)
+        for cid in list(CANONICAL_COMPONENTS) + ["C14", "C16"]}
+    report["indices"] = {
+        ikey: {"key": ikey, "name": INDEX_DEFS[ikey]["name"],
+               "category": INDEX_DEFS[ikey]["category"],
+               "description": INDEX_DEFS[ikey]["description"],
+               "target": INDEX_DEFS[ikey]["target"],
+               "score": None, "label": "Unavailable",
+               "status": "unavailable",
+               "components": INDEX_DEFS[ikey]["components"],
+               "n_components_scored": 0, "n_components_proxy": 0,
+               "n_components_unavailable": len(INDEX_DEFS[ikey]["components"]),
+               "method": "mean of available component scores",
+               "detail": None}
+        for ikey in INDICES}
+    report["index_analysis"] = {}
+    report["index_predictions"] = {ikey: None for ikey in INDICES}
+    report["hwi"] = {"score": None, "label": "Unavailable",
+                     "method": report["hwi"].get("method"),
+                     "weight_coverage_pct": 0, "available_indices": [],
+                     "missing_indices": list(HWI_WEIGHTS),
+                     "is_partial": True}
+    report["data_quality"] = {
+        "coverage_pct": 0.0, "n_components_available": 0,
+        "n_components_total": len(CANONICAL_COMPONENTS),
+        "notes": [note,
+                  "Median-conditioned analysis normally renders despite "
+                  "partial extraction; this degraded report means the "
+                  "model service itself failed."]}
+    report["analysis"] = {"summary": f"Analysis unavailable at {name}. {note}",
+                          "findings": [], "risks": []}
+    report["forecasts"] = {"horizon": "next 7 days (short-term only)",
+                           "values": [], "uncertainty": "not calibrated",
+                           "note": note}
+    report["provenance"] = {"model_artifacts": {},
+                            "data_sources": [],
+                            "limitations": [note]}
     return report
 
 
@@ -1123,7 +1238,8 @@ def root():
         "lstm_models_missing": lstm_missing,
         "ensemble_status": _ensemble_status,
         "endpoints": ["/health", "/predict", "/api/analyze", "/api/dashboard",
-                      "/api/extract", "/api/scenario"],
+                      "/api/extract", "/api/scenario", "/api/verify-key",
+                      "/api/proxy/openaq", "/api/proxy/worldpop", "/api/overpass"],
         "docs": "/docs",
     }
 
@@ -1191,8 +1307,8 @@ def analyze(req: AnalyzeRequest):
     date = req.date or "2025-12-15"
     try:
         report = _build_report(req.lat, req.lon, req.name, date)
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:  # noqa: BLE001 - render honest degraded report
+        report = _degraded_report(req.lat, req.lon, req.name, date, e)
     _log_analysis(report, req.lat, req.lon, req.name, date)
     return report
 
@@ -1251,19 +1367,521 @@ def verify_key(payload: dict):
     return {"ok": False, "status": "invalid", "transient": True,
             "error": "Provider returned HTTP %d — key could not be verified. Try again." % code}
 
+
+# ---------- Extraction proxies (OpenAQ / WorldPop) ----------
+# Browser-direct calls fail CORS: OpenAQ's gateway answers the
+# X-API-Key preflight (OPTIONS) with 401 and no Allow-Methods/Headers,
+# and WorldPop sends no Access-Control-Allow-Origin at all (www also
+# 301-redirects to hub.worldpop.org). These endpoints make the upstream
+# call server-side instead. The OpenAQ key is supplied per-request,
+# used for that request's upstream call(s) only, and is never logged
+# or stored. Responses mirror /api/verify-key: HTTP 200 with
+# {ok, status, error, transient} so the frontend can show a graceful
+# needs-key / queued / error state instead of "Failed to fetch".
+
+def _proxy_error(status, error, transient, upstream_status=None):
+    out = {"ok": False, "status": status, "error": error,
+           "transient": bool(transient)}
+    if upstream_status is not None:
+        out["upstream_status"] = upstream_status
+    return out
+
+
+def _openaq_get(path, value):
+    """One server-side OpenAQ GET. Returns (code, parsed_json_or_None).
+    Raises nothing; network failure is (None, None) after retries.
+    The key travels only in the X-API-Key header and never appears
+    in any message."""
+    import urllib.request
+    import urllib.error
+    req = urllib.request.Request(
+        "https://api.openaq.org/v3" + path,
+        headers={"X-API-Key": value, "Accept": "application/json"})
+    for _attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as res:
+                return res.status, json.loads(
+                    res.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            return e.code, None
+        except Exception:
+            continue  # transient network/truncation: retry
+    return None, None
+
+
+def _openaq_key(payload):
+    return str(payload.get("value") or payload.get("api_key")
+               or payload.get("key") or "").strip()
+
+
+def _openaq_rejected(code):
+    if code in (401, 403):
+        return _proxy_error(
+            "invalid",
+            "OpenAQ rejected the key (HTTP %d). Check the key and try again." % code,
+            False, code)
+    if code is None:
+        return _proxy_error(
+            "error", "Backend could not reach OpenAQ. Try again.", True)
+    return _proxy_error(
+        "error", "OpenAQ returned HTTP %d. Try again." % code, True, code)
+
+
+@app.post("/api/proxy/openaq/locations")
+def proxy_openaq_locations(payload: dict):
+    """Proxy GET /v3/locations?coordinates=lat,lng&radius&limit."""
+    value = _openaq_key(payload)
+    if not value:
+        return _proxy_error("invalid", "Empty OpenAQ key.", False)
+    try:
+        lat = float(payload.get("lat"))
+        lng = float(payload.get("lng", payload.get("lon")))
+    except (TypeError, ValueError):
+        return _proxy_error("error", "lat/lng are required numbers.", False)
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return _proxy_error("error", "lat/lng out of range.", False)
+    try:
+        radius = int(payload.get("radius", 25000))
+        limit = int(payload.get("limit", 10))
+    except (TypeError, ValueError):
+        return _proxy_error("error", "radius/limit must be integers.", False)
+    radius = max(100, min(radius, 25000))
+    limit = max(1, min(limit, 10))
+    code, data = _openaq_get(
+        "/locations?coordinates=%s,%s&radius=%d&limit=%d"
+        % (lat, lng, radius, limit), value)
+    if code != 200 or not isinstance(data, dict):
+        return _openaq_rejected(code)
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    return {"ok": True, "status": "ok" if results else "not-found",
+            "results": results}
+
+
+@app.post("/api/proxy/openaq/latest")
+def proxy_openaq_latest(payload: dict):
+    """Proxy GET /v3/locations/{location_id}/latest?limit=100."""
+    value = _openaq_key(payload)
+    if not value:
+        return _proxy_error("invalid", "Empty OpenAQ key.", False)
+    try:
+        location_id = int(payload.get("location_id"))
+    except (TypeError, ValueError):
+        return _proxy_error("error", "location_id is a required integer.", False)
+    if location_id <= 0:
+        return _proxy_error("error", "location_id must be positive.", False)
+    code, data = _openaq_get(
+        "/locations/%d/latest?limit=100" % location_id, value)
+    if code != 200 or not isinstance(data, dict):
+        return _openaq_rejected(code)
+    results = data.get("results") if isinstance(data.get("results"), list) else []
+    return {"ok": True, "status": "ok" if results else "not-found",
+            "results": results}
+
+
+@app.post("/api/proxy/openaq")
+def proxy_openaq(payload: dict):
+    """Aggregated C01-C06 leg: locations within radius + latest
+    measurements at the nearest few, in one request so the key is
+    supplied once. Returns {ok, status, locations, counts, raw}."""
+    loc = proxy_openaq_locations(payload)
+    if not loc.get("ok"):
+        return loc
+    locations = loc.get("results") or []
+    if not locations:
+        return {"ok": True, "status": "not-found", "locations": 0,
+                "counts": {}, "raw": []}
+    value = _openaq_key(payload)
+    counts, raw = {}, []
+    for entry in locations[:5]:
+        loc_id = entry.get("id") if isinstance(entry, dict) else None
+        if loc_id is None:
+            continue
+        code, data = _openaq_get("/locations/%s/latest?limit=100" % loc_id, value)
+        if code in (401, 403):
+            return _openaq_rejected(code)
+        if code != 200 or not isinstance(data, dict):
+            continue  # one station failing must not sink the leg
+        for m in data.get("results") or []:
+            param = (m.get("parameter") or {}).get("name")
+            if not param:
+                continue
+            counts[param] = counts.get(param, 0) + 1
+            raw.append({"parameter": param, "value": m.get("value"),
+                        "unit": m.get("unit"),
+                        "datetime": (m.get("datetime") or {}).get("utc"),
+                        "location_id": m.get("locationId")})
+    return {"ok": True, "status": "ok", "locations": len(locations),
+            "counts": counts, "raw": raw}
+
+
+_worldpop_cache: dict = {}  # iso3 -> (epoch, result); catalogue is static
+_WORLDPOP_CACHE_TTL = 6 * 3600
+
+
+def _worldpop_catalogue(iso3):
+    """Server-side WorldPop catalogue lookup (hub host; www 301s there
+    and neither sends CORS headers). Returns the trimmed shape the
+    frontend needs — dataset count + years, not the full payload."""
+    import re as _re
+    import time as _time
+    import urllib.request
+    import urllib.error
+    iso3 = str(iso3 or "").strip().upper()
+    if not _re.fullmatch(r"[A-Z]{3}", iso3):
+        return _proxy_error("error", "iso3 must be a 3-letter country code.", False)
+    cached = _worldpop_cache.get(iso3)
+    if cached and _time.time() - cached[0] < _WORLDPOP_CACHE_TTL:
+        return cached[1]
+    # The hub answers chunked with Connection: close and the body is
+    # intermittently truncated mid-JSON (observed 2026-12-22: most
+    # BGD reads cut at 8-32 KB of the full 38,629 bytes; roughly
+    # 1 in 6-10 reads completes through this network). Race concurrent
+    # reads per round and take the first that parses — a complete
+    # read is unambiguous because it parses as JSON.
+    import concurrent.futures
+
+    def _fetch_once():
+        req = urllib.request.Request(
+            "https://hub.worldpop.org/rest/data/pop/wpgp?iso3=" + iso3,
+            headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                return res.status, json.loads(
+                    res.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            return e.code, None
+        except Exception:
+            return None, None  # truncated / network
+
+    code, data = None, None
+    for _round in range(5):
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+        try:
+            futures = [pool.submit(_fetch_once) for _ in range(8)]
+            for fut in concurrent.futures.as_completed(futures):
+                c, d = fut.result()
+                if d is not None:
+                    code, data = c, d
+                    break
+                if c is not None and c != 200:
+                    code = c
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        if data is not None:
+            break
+    if data is None:
+        if code is not None:
+            return _proxy_error(
+                "error", "WorldPop returned HTTP %d. Try again." % code,
+                True, code)
+        return _proxy_error("error",
+                            "Backend could not reach WorldPop. Try again.", True)
+    sets = data.get("data") if isinstance(data.get("data"), list) else []
+    years = sorted({str(d.get("popyear")) for d in sets
+                    if isinstance(d, dict) and d.get("popyear")})
+    result = {"ok": True, "status": "ok" if sets else "not-found",
+              "iso3": iso3, "datasets": len(sets), "years": years}
+    if sets:
+        _worldpop_cache[iso3] = (_time.time(), result)
+    return result
+
+
+@app.post("/api/proxy/worldpop")
+def proxy_worldpop_post(payload: dict):
+    """Proxy WorldPop wpgp catalogue for {iso3}. No key involved."""
+    return _worldpop_catalogue(payload.get("iso3"))
+
+
+@app.get("/api/proxy/worldpop")
+def proxy_worldpop_get(iso3: str = ""):
+    return _worldpop_catalogue(iso3)
+
+
+# ---------- Overpass proxy + queued extraction legs ----------
+# Live diagnosis 2026-12-23 (study bbox 22.80,89.24-24.80,91.31):
+# overpass-api.de at capacity (502 "all query workers busy" / read
+# timeouts), overpass.kumi.systems HTTP 200 with an HTML runtime-error
+# page (no JSON), maps.mail.ru working with CORS "*" and a current
+# OSM base (sequential counts: C23 209,638 highway ways, C25 1,187
+# hospitals, C27 401 police/fire features). Parallel heavy counts get
+# 504s, so counts run sequentially with mirror fallback. The frontend
+# also had a query bug: C24's first clause carried no bbox (planet-wide
+# query). Current OSM data exists for the study area; "no 2025
+# study-area data" was false — counts are labelled with extraction
+# date + OSM-base timestamp instead.
+OVERPASS_ENDPOINTS = [
+    e.strip() for e in os.environ.get(
+        "LUPUS_OVERPASS_ENDPOINTS",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter,"
+        "https://overpass-api.de/api/interpreter,"
+        "https://overpass.kumi.systems/api/interpreter").split(",")
+    if e.strip()]
+# Whitelisted clauses only — arbitrary Overpass QL is never accepted
+# from a client (no open proxy / SSRF surface). Every clause gets the
+# bbox appended server-side.
+OVERPASS_CLAUSES = {
+    "C23": ['way["highway"]'],
+    "C24": ['nwr["public_transport"]', 'nwr["highway"="bus_stop"]'],
+    "C25": ['nwr["amenity"="hospital"]'],
+    "C27": ['nwr["amenity"~"^(police|fire_station)$"]'],
+}
+
+
+def _valid_bbox(bbox) -> list[float] | None:
+    """bbox = [minLng, minLat, maxLng, maxLat] (frontend order)."""
+    try:
+        vals = [float(v) for v in bbox]
+    except (TypeError, ValueError):
+        return None
+    if len(vals) != 4:
+        return None
+    min_lng, min_lat, max_lng, max_lat = vals
+    if not (-180 <= min_lng < max_lng <= 180
+            and -90 <= min_lat < max_lat <= 90):
+        return None
+    # Public mirrors choke on huge areas; cap at ~4x4 degrees.
+    if (max_lng - min_lng) > 4 or (max_lat - min_lat) > 4:
+        return None
+    return vals
+
+
+def _overpass_query(cid: str, bbox: list[float]) -> str:
+    min_lng, min_lat, max_lng, max_lat = bbox
+    box = f"({min_lat},{min_lng},{max_lat},{max_lng})"
+    clauses = "".join(f"{c}{box};" for c in OVERPASS_CLAUSES[cid])
+    return f"[out:json][timeout:30];({clauses});out count;"
+
+
+def _overpass_count(cid: str, bbox: list[float],
+                    timeout_each: float = 35.0) -> dict:
+    """Sequential mirror fallback. Returns a status dict; upstream
+    failure is status 'queued' (retryable), never an exception/500.
+    HTML-with-200 and remark-bearing responses are rejected."""
+    import urllib.request
+    import urllib.error
+    import urllib.parse
+    attempts = []
+    query = _overpass_query(cid, bbox)
+    for endpoint in OVERPASS_ENDPOINTS:
+        host = endpoint.split("/")[2] if "://" in endpoint else endpoint
+        req = urllib.request.Request(
+            endpoint,
+            data=urllib.parse.urlencode({"data": query}).encode(),
+            headers={"User-Agent": "LupusCortex-model-service/4.0",
+                     "Accept": "application/json",
+                     "Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_each) as res:
+                body = res.read().decode("utf-8", "replace")
+                code = res.status
+        except urllib.error.HTTPError as e:
+            attempts.append(f"{host}: HTTP {e.code}")
+            continue
+        except Exception as e:  # noqa: BLE001 - try next mirror
+            attempts.append(f"{host}: {type(e).__name__}")
+            continue
+        try:
+            data = json.loads(body)
+        except (ValueError, TypeError):
+            attempts.append(f"{host}: non-JSON response (HTTP {code})")
+            continue
+        elements = data.get("elements") if isinstance(data, dict) else None
+        total = None
+        if isinstance(elements, list) and elements:
+            total = (elements[0].get("tags") or {}).get("total")
+        if data.get("remark") or total is None:
+            attempts.append(f"{host}: Overpass error response")
+            continue
+        count = int(total)
+        return {
+            "status": "ok" if count else "not-found",
+            "count": count,
+            "osm_base_timestamp": (data.get("osm3s") or {}).get(
+                "timestamp_osm_base"),
+            "extracted_at": datetime.now(timezone.utc).isoformat(),
+            "endpoint": endpoint,
+            "attempts": attempts,
+        }
+    return {"status": "queued", "count": None, "attempts": attempts,
+            "extracted_at": datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/overpass")
+def overpass_proxy(payload: dict):
+    """Current-OSM feature count for C23/C24/C25/C27 (whitelisted).
+    Upstream failure returns HTTP 200 status 'queued', not an error."""
+    cid = str(payload.get("component_id") or payload.get("id") or "")
+    if cid not in OVERPASS_CLAUSES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"component_id must be one of {sorted(OVERPASS_CLAUSES)}")
+    bbox = _valid_bbox(payload.get("bbox"))
+    if bbox is None:
+        raise HTTPException(
+            status_code=422,
+            detail="bbox must be [minLng, minLat, maxLng, maxLat], "
+                   "ordered, within range, at most 4x4 degrees")
+    result = _overpass_count(cid, bbox)
+    result["component_id"] = cid
+    result["detail"] = _osm_detail(cid, result)
+    return result
+
+
+def _osm_detail(cid: str, result: dict) -> str:
+    if result.get("count") is None:
+        return ("Overpass mirrors unreachable from the backend ("
+                + "; ".join(result.get("attempts") or ["no attempt"])
+                + ") — queued for retry. Retrieval failure, not a "
+                  "no-data result; current OSM data exists for the area.")
+    when = f"extracted {str(result.get('extracted_at'))[:10]}"
+    if result.get("osm_base_timestamp"):
+        when += f" (OSM base {result['osm_base_timestamp']})"
+    return (f"Current OpenStreetMap {when} via backend proxy "
+            f"({result.get('endpoint')}): {result['count']} matching "
+            "features in the area. Feature count is extraction "
+            "evidence, not a validated component value; analysis uses "
+            "its median-conditioned/static fallback for this component.")
+
+
+# Queued legs the browser cannot run. Each gets an honest backend
+# status transition in /api/extract — processed (OSM), needs-key
+# (Earthdata token missing/expired/invalid), or queued with the exact
+# reason. Nothing is dropped and nothing is reported as Error.
+_QUEUED_HANDLERS = {
+    "C09": "MERRA-2 (GES DISC)",
+    "C10": "MERRA-2 (GES DISC)",
+    "C19": "MODIS/VIIRS flood products (event-based)",
+    "C30a": "UNDRR Sendai Framework composite",
+}
+
+
+def _process_extraction_bundle(payload: dict) -> dict:
+    """Per-component backend status transitions for one bundle."""
+    manifest = payload.get("manifest") or {}
+    key_statuses = manifest.get("key_statuses") or {}
+    earthdata = str(key_statuses.get("earthdata") or "missing")
+    cams = str(key_statuses.get("cams") or "missing")
+    area = payload.get("area") or {}
+    bbox = _valid_bbox(area.get("bbox"))
+    statuses: dict[str, dict] = {}
+    components = payload.get("components")
+    if not isinstance(components, list):
+        components = []
+    for entry in components:
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or "")
+        if not cid:
+            continue
+        incoming = str(entry.get("status") or "")
+        if cid in ("C09", "C10"):
+            if earthdata in ("missing", "expired", "invalid"):
+                statuses[cid] = {
+                    "status": "needs-key", "handler": _QUEUED_HANDLERS[cid],
+                    "detail": (
+                        f"MERRA-2 queued for backend, but the Earthdata "
+                        f"token is {earthdata} — regenerate the token and "
+                        "enter it in the API keys popup. No value invented; "
+                        "analysis uses the median-conditioned fallback.")}
+            else:
+                statuses[cid] = {
+                    "status": "queued", "handler": _QUEUED_HANDLERS[cid],
+                    "detail": (
+                        "MERRA-2 queued for backend: GES DISC is not "
+                        "browser-callable and this service holds no "
+                        "Earthdata token value (key values never leave "
+                        "the browser), so the leg stays queued until the "
+                        "token is provisioned server-side. Analysis uses "
+                        "the median-conditioned fallback.")}
+        elif cid == "C19":
+            statuses[cid] = {
+                "status": "queued", "handler": _QUEUED_HANDLERS[cid],
+                "detail": ("Flood risk queued for backend: event-based "
+                           "MODIS/VIIRS flood products have no browser "
+                           "collection and no backend handler is wired "
+                           "yet — queued, not dropped. Analysis uses "
+                           "the median-conditioned fallback.")}
+        elif cid == "C30a":
+            statuses[cid] = {
+                "status": "queued", "handler": _QUEUED_HANDLERS[cid],
+                "detail": ("Disaster exposure queued for backend: the "
+                           "UNDRR Sendai composite has no browser API "
+                           "and no backend handler is wired yet — "
+                           "queued, not dropped. Analysis uses the "
+                           "median-conditioned fallback.")}
+        elif cid in OVERPASS_CLAUSES and incoming in (
+                "queued", "unavailable", "error"):
+            # Backend actually processes the OSM retry, sequentially.
+            if bbox is None:
+                statuses[cid] = {
+                    "status": "queued", "handler": "OpenStreetMap (Overpass)",
+                    "detail": ("OSM leg queued for backend Overpass retry, "
+                               "but the bundle carries no valid bbox.")}
+            else:
+                result = _overpass_count(cid, bbox)
+                statuses[cid] = {
+                    "status": result["status"],
+                    "handler": "OpenStreetMap (Overpass)",
+                    "detail": _osm_detail(cid, result),
+                    "count": result.get("count"),
+                    "osm_base_timestamp": result.get("osm_base_timestamp"),
+                    "extracted_at": result.get("extracted_at"),
+                    "endpoint": result.get("endpoint"),
+                }
+        elif incoming == "queued":
+            statuses[cid] = {
+                "status": "queued", "handler": "backend",
+                "detail": ("Queued for backend; no handler wired for "
+                           "this leg yet — queued, not dropped.")}
+        elif incoming == "needs-key":
+            statuses[cid] = {
+                "status": "needs-key", "handler": "backend",
+                "detail": entry.get("evidence") or
+                          "Needs the matching API key in the popup."}
+        else:
+            statuses[cid] = {
+                "status": incoming or "recorded", "handler": "recorded",
+                "detail": entry.get("evidence") or "Recorded as extracted."}
+    return {
+        "component_statuses": statuses,
+        "queued": [cid for cid, st in statuses.items()
+                   if st["status"] == "queued"],
+        "needs_key": [cid for cid, st in statuses.items()
+                      if st["status"] == "needs-key"],
+        # CAMS is pending by design: ADS has no lightweight auth check,
+        # the first backend retrieve is the real verification.
+        "key_status": {"cams": "pending" if cams in (
+            "pending", "verified") else cams},
+        "cams_detail": ("CAMS ADS leg pending by design — the key is "
+                        "verified on the first backend retrieve, not in "
+                        "the browser."),
+        "earthdata_status": earthdata,
+    }
+
+
 @app.post("/api/extract")
 def extract(payload: dict):
     """Accept a data-extractor bundle (kind 'lupus-cortex-extraction').
 
-    The bundle is stored as one JSON line in extractions.jsonl for later
-    processing. This service does not verify API keys — the frontend
-    verifies keys in the browser before extraction.
+    Queued legs are processed into honest per-component status
+    transitions (see _process_extraction_bundle): OSM legs are retried
+    server-side via Overpass mirrors, MERRA-2 reports needs-key while
+    the Earthdata token is missing/expired/invalid, flood/UNDRR stay
+    queued with reasons, CAMS stays pending by design. The bundle and
+    its transitions are stored as one JSON line in extractions.jsonl.
+    Key values are never sent by the frontend and never stored here.
     """
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="bundle must be an object")
+    processed = _process_extraction_bundle(payload)
     _append_jsonl(LOG_DIR / "extractions.jsonl", {
         "received_at": datetime.now(timezone.utc).isoformat(),
         "bundle": payload,
+        "backend_processing": processed,
     })
-    return {"accepted": True, "key_status": {}}
+    return {"accepted": True,
+            "extraction_id": payload.get("extraction_id"),
+            **processed}
 
 
 @app.post("/api/scenario")
@@ -1276,8 +1894,8 @@ def scenario(payload: dict):
     date = payload.get("date") or "2025-12-15"
     try:
         baseline = _build_report(lat, lon, name, date)
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:  # noqa: BLE001 - degraded baseline, not a 500
+        baseline = _degraded_report(lat, lon, name, date, e)
     return {
         "schema_version": SCHEMA_VERSION,
         "baseline": baseline,
