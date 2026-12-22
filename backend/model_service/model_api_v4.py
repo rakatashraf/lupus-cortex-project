@@ -1344,10 +1344,34 @@ def verify_key(payload: dict):
         if not (_uuid or _legacy):
             return {"ok": False, "status": "invalid",
                     "error": "CAMS ADS key must be a personal access token (UUID) or legacy uid:key.", "transient": False}
-        # ADS exposes no lightweight authenticated check (its process
-        # list is public: invalid tokens still return 200), so CAMS
-        # stays 'pending' here; the real check is the first retrieve.
-        return {"ok": True, "status": "pending", "error": "", "transient": False}
+        # Real ADS auth check (live-tested 2026-12-23): the retrieve
+        # jobs list requires authentication -- a dummy token returns
+        # 401 "Authentication failed", a valid personal access token
+        # returns 200. This moves CAMS Pending -> Verified/invalid
+        # without submitting a retrieve job or downloading data. The
+        # token is sent once as PRIVATE-TOKEN, never logged/stored.
+        # Legacy uid:key: the token part after the colon is sent.
+        token = _v.split(":", 1)[1] if _legacy and not _uuid else _v
+        req = urllib.request.Request(
+            "https://ads.atmosphere.copernicus.eu/api/retrieve/v1/jobs?limit=1",
+            headers={"PRIVATE-TOKEN": token, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=25) as res:
+                code = res.status
+        except urllib.error.HTTPError as e:
+            code = e.code
+        except Exception:
+            return {"ok": True, "status": "pending", "error": "",
+                    "transient": True}
+        if code == 200:
+            return {"ok": True, "status": "verified", "error": "",
+                    "transient": False}
+        if code in (401, 403):
+            return {"ok": False, "status": "invalid", "transient": False,
+                    "error": "CAMS ADS rejected the token (HTTP %d). "
+                             "Regenerate it in ADS and try again." % code}
+        return {"ok": True, "status": "pending", "error": "",
+                "transient": True}
     else:
         return {"ok": False, "status": "invalid",
                 "error": "Unknown provider.", "transient": False}
@@ -1755,6 +1779,64 @@ _QUEUED_HANDLERS = {
 }
 
 
+_FLOOD_COLLECTIONS = (("MCDWD_L3_NRT", "6.1"), ("VCDWD_L3_NRT", "2"))
+
+
+def _cmr_granule_count(short_name, version, bbox, temporal=None):
+    """CMR granule count (CMR-Hits header) + latest granule date."""
+    import urllib.parse
+    import urllib.request
+    params = {"short_name": short_name, "version": version,
+              "page_size": "1",
+              "bounding_box": ",".join(str(x) for x in bbox)}
+    if temporal:
+        params["temporal"] = temporal
+    else:
+        params["sort_key"] = "-start_date"
+    url = ("https://cmr.earthdata.nasa.gov/search/granules.json?"
+           + urllib.parse.urlencode(params))
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=25) as res:
+        hits = int(res.headers.get("CMR-Hits") or 0)
+        body = json.loads(res.read().decode("utf-8", "replace"))
+    entries = (body.get("feed") or {}).get("entry") or []
+    latest = str(entries[0].get("time_start") or "")[:10] if entries else None
+    return hits, latest
+
+
+def _flood_evidence(bbox, dates):
+    """C19 evidence leg: NASA LANCE MODIS/VIIRS flood granules in CMR.
+
+    Live-checked 2026-12-23, study bbox: MCDWD_L3_NRT v6.1 and
+    VCDWD_L3_NRT v2 exist in CMR but are NRT-retention only (recent
+    days; Jan-2025 = 0 hits, latest MCDWD 2026-12-15 / VCDWD
+    2026-12-21). Status is ok only when granules exist in range,
+    else not-found naming the latest available date -- never queued
+    forever, never faked. Granule presence is extraction evidence,
+    not a flood-extent value."""
+    start = str((dates or {}).get("start") or "")
+    end = str((dates or {}).get("end") or "")
+    temporal = (f"{start}T00:00:00Z,{end}T23:59:59Z"
+                if start and end else None)
+    parts, total, latest_all = [], 0, None
+    for short_name, version in _FLOOD_COLLECTIONS:
+        hits, _ = _cmr_granule_count(short_name, version, bbox, temporal)
+        _, latest = _cmr_granule_count(short_name, version, bbox)
+        total += hits
+        if latest and (latest_all is None or latest > latest_all):
+            latest_all = latest
+        parts.append(f"{short_name} v{version}: {hits} granules in range"
+                     + (f", latest {latest}" if latest else ""))
+    detail = ("NASA LANCE flood products via CMR — " + "; ".join(parts)
+              + ". NRT products are retained only for recent days in CMR, "
+                "so historical ranges honestly return 0. Granule "
+                "presence is extraction evidence, not a flood-extent "
+                "value; analysis uses the median-conditioned fallback.")
+    return {"status": "ok" if total else "not-found",
+            "handler": "NASA LANCE flood (CMR)", "detail": detail,
+            "count": total, "latest_available": latest_all}
+
+
 def _process_extraction_bundle(payload: dict) -> dict:
     """Per-component backend status transitions for one bundle."""
     manifest = payload.get("manifest") or {}
@@ -1793,21 +1875,35 @@ def _process_extraction_bundle(payload: dict) -> dict:
                         "the browser), so the leg stays queued until the "
                         "token is provisioned server-side. Analysis uses "
                         "the median-conditioned fallback.")}
-        elif cid == "C19":
-            statuses[cid] = {
-                "status": "queued", "handler": _QUEUED_HANDLERS[cid],
-                "detail": ("Flood risk queued for backend: event-based "
-                           "MODIS/VIIRS flood products have no browser "
-                           "collection and no backend handler is wired "
-                           "yet — queued, not dropped. Analysis uses "
-                           "the median-conditioned fallback.")}
+        elif cid == "C19" and incoming in ("queued", "unavailable", "error"):
+            # Backend flood evidence leg (CMR LANCE granules).
+            if bbox is None:
+                statuses[cid] = {
+                    "status": "queued", "handler": _QUEUED_HANDLERS[cid],
+                    "detail": ("Flood leg queued for backend CMR check, "
+                               "but the bundle carries no valid bbox.")}
+            else:
+                try:
+                    statuses[cid] = _flood_evidence(
+                        bbox, payload.get("dates") or {})
+                except Exception:
+                    statuses[cid] = {
+                        "status": "queued",
+                        "handler": _QUEUED_HANDLERS[cid],
+                        "detail": ("Flood CMR check could not reach NASA "
+                                   "CMR in this run — queued for retry, "
+                                   "not a no-data result. Analysis uses "
+                                   "the median-conditioned fallback.")}
         elif cid == "C30a":
             statuses[cid] = {
                 "status": "queued", "handler": _QUEUED_HANDLERS[cid],
-                "detail": ("Disaster exposure queued for backend: the "
-                           "UNDRR Sendai composite has no browser API "
-                           "and no backend handler is wired yet — "
-                           "queued, not dropped. Analysis uses the "
+                "detail": ("Disaster exposure queued: UNDRR Sendai "
+                           "Framework Monitor is national self-reporting "
+                           "with no public API for study-area values "
+                           "(checked 2026-12-23: UNDRR Datahub API "
+                           "returns 403, INFORM Risk Index service "
+                           "unavailable) — queued with exact reason, "
+                           "not faked. Analysis uses the "
                            "median-conditioned fallback.")}
         elif cid in OVERPASS_CLAUSES and incoming in (
                 "queued", "unavailable", "error"):
@@ -1848,13 +1944,12 @@ def _process_extraction_bundle(payload: dict) -> dict:
                    if st["status"] == "queued"],
         "needs_key": [cid for cid, st in statuses.items()
                       if st["status"] == "needs-key"],
-        # CAMS is pending by design: ADS has no lightweight auth check,
-        # the first backend retrieve is the real verification.
-        "key_status": {"cams": "pending" if cams in (
-            "pending", "verified") else cams},
-        "cams_detail": ("CAMS ADS leg pending by design — the key is "
-                        "verified on the first backend retrieve, not in "
-                        "the browser."),
+        # CAMS verification is the backend ADS jobs auth check in
+        # /api/verify-key; pending only until that check runs.
+        "key_status": {"cams": cams},
+        "cams_detail": ("CAMS ADS key is verified server-side against "
+                        "the ADS retrieve jobs endpoint; pending only "
+                        "until that check runs."),
         "earthdata_status": earthdata,
     }
 

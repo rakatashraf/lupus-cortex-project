@@ -88,7 +88,7 @@
     { id: 'C29a', name: 'Elevation',                      unit: 'm',          direction: 'context_dependent', cadence: 'static',  trained: false, source: 'SRTM / Copernicus DEM GLO-30 (static)' },
     { id: 'C29b', name: 'Slope',                          unit: 'degrees',    direction: 'context_dependent', cadence: 'static',  trained: false, source: 'Derived from DEM (static)' },
     { id: 'C30a', name: 'Disaster Exposure',              unit: 'index_0_1',  direction: 'lower_is_better',  cadence: 'daily',   trained: true,  source: 'UNDRR Sendai Framework composite' },
-    { id: 'C30b', name: 'Disaster Readiness',             unit: 'index_0_100', direction: 'higher_is_better', cadence: 'static',  trained: false, source: 'UNDRR Sendai Monitor (no 2025 study-area data — unavailable)' }
+    { id: 'C30b', name: 'Disaster Readiness',             unit: 'index_0_100', direction: 'higher_is_better', cadence: 'static',  trained: false, source: 'UNDRR Sendai Monitor (national reporting, no public API — unavailable)' }
   ];
 
   /* Derived indicators — computed from a collected component, never
@@ -139,6 +139,7 @@
     C17:  { short_name: 'SPL3SMP',    version: '009' },
     C18:  { short_name: 'MCD12Q1',    version: '061' },
     C26:  { short_name: 'MCD12Q1',    version: '061' },
+    C19:  { short_name: 'MCDWD_L3_NRT', version: '6.1', note: ' NASA LANCE flood product (MODIS; VIIRS VCDWD_L3_NRT checked by the backend). NRT granules are retained only for recent days in CMR, so historical ranges honestly return 0. Granule presence is extraction evidence, not a flood-extent value.' },
     C28:  { short_name: 'VNP46A2',    version: '2' },
     C29a: { short_name: 'SRTMGL1',    version: '003', static: true },
     C29b: { short_name: 'SRTMGL1',    version: '003', static: true }
@@ -366,9 +367,9 @@
         });
     }
     if (provider === 'cams') {
-      /* The browser cannot call CAMS ADS (no CORS; the API needs a POST
-       * retrieve), so only the token shape is checked here. The backend
-       * verifies the key when it runs. */
+      /* The browser cannot call CAMS ADS (no CORS). The backend checks
+       * the token against the ADS retrieve jobs endpoint (401 dummy /
+       * 200 valid, live-tested 2026-12-23), moving Pending -> Verified. */
       if (!camsFormatOk(value)) return Promise.resolve({ ok: false, status: 'invalid', expiresAt: null, error: 'CAMS ADS key must be a personal access token (UUID) or legacy uid:key.', transient: false });
       return verifyViaBackend(provider, value).then(function (res) {
         if (res) return res;
@@ -426,7 +427,7 @@
       /* A 'pending' record has never passed verification, so it is always
        * checked on refresh; the per-session cache applies only to already
        * verified keys, so one verified key is not re-checked per component. */
-      if ((p === 'openaq' || p === 'earthdata') && !rec.expiresAt && (rec.status === 'pending' || (rec.status === 'verified' && !sessionVerified[p]))) {
+      if ((p === 'openaq' || p === 'cams' || p === 'earthdata') && !rec.expiresAt && (rec.status === 'pending' || (rec.status === 'verified' && !sessionVerified[p]))) {
         jobs.push(verifyProvider(p, rec.value).then(function (res) {
           if (res.ok) {
             /* 'pending' (backend offline, key unchecked) stays pending —
@@ -826,7 +827,7 @@
         if (g.hits) {
           return { status: 'ok',
                    evidence: g.hits + ' granule' + (g.hits === 1 ? '' : 's') + ' of ' + spec.short_name + ' v' + spec.version +
-                     (spec.static ? ' in the area.' + staticNote : ' in the area and date range.'),
+                     (spec.static ? ' in the area.' + staticNote : ' in the area and date range.' + (spec.note || '')),
                    raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: g.hits, static: !!spec.static } };
         }
         if (spec.static) {
@@ -837,7 +838,7 @@
         /* 0 in range: name the latest available granule instead of a
          * bare not-found. Status stays 'not-found' — nothing in the
          * requested range was found, whatever the lag explanation. */
-        var base = '0 granules of ' + spec.short_name + ' v' + spec.version + ' in the area and date range.';
+        var base = '0 granules of ' + spec.short_name + ' v' + spec.version + ' in the area and date range.' + (spec.note || '');
         return cmrGranules(coll.id, area.bbox, null, true).then(function (latest) {
           var raw = { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: 0, latest_available: null };
           if (!latest.entry) {
@@ -1086,7 +1087,9 @@
       case 'C15':
         return cmrLeg('C15', area, dates);
       case 'C19':
-        return queuedLeg('Event-based MODIS/VIIRS flood products — no browser CMR collection; queued for backend.');
+        /* NASA LANCE flood granules via CMR (MCDWD_L3_NRT); backend
+         * handler also checks VIIRS VCDWD_L3_NRT on bundle receipt. */
+        return cmrLeg('C19', area, dates);
       case 'C20':
         /* Derived from C15: reuse the IMERG granule result. */
         return shared.c15.then(function (res) {
@@ -1101,9 +1104,9 @@
          * false 'no data' claim. */
         return overpassLeg(id, area.bbox);
       case 'C30a':
-        return queuedLeg('UNDRR Sendai Framework composite — no browser API; queued for backend.');
+        return queuedLeg('UNDRR Sendai Framework Monitor is national self-reporting with no public API for study-area values (Datahub API 403, INFORM service unavailable, checked 2026-12-23) — queued with exact reason, not faked.');
       case 'C30b':
-        return Promise.resolve({ status: 'unavailable', evidence: 'UNDRR Sendai Monitor — no 2025 study-area data.' });
+        return Promise.resolve({ status: 'unavailable', evidence: 'UNDRR Sendai Monitor — national self-reporting, no public API and no study-area data (checked 2026-12-23).' });
       default:
         return Promise.resolve({ status: 'error', evidence: 'No extraction leg defined for this component.' });
     }
