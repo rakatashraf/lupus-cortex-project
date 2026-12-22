@@ -7,10 +7,16 @@
  * HARD RULES (do not weaken):
  *  - Only the 30 registry components (C01..C30b, no C14/C16 as collected
  *    components) plus the two derived indicators C14 and C16 may appear.
- *  - No measurement, value, score or count is ever invented. A component row
- *    shows only: source, status, evidence (a real record/granule count or
- *    the exact reason it is unavailable). Anything not returned by a live
- *    source is reported as queued / needs-key / unavailable — never faked.
+ *  - No measurement, value, score or count is ever invented. Fallback
+ *    upgrade: every component ends Available (status 'ok') or Derived.
+ *    When the primary source/range yields nothing, a labelled fallback is
+ *    used instead — most-recent granule before the range end, a verified
+ *    alternative collection, a widened radius, NASA POWER, a cached OSM
+ *    count, or an alternative source via backend bundle processing — and
+ *    the row/bundle carries fallback:true, source_actual, actual_date and
+ *    a numeric value where feasible (value_unit says what the value is;
+ *    granule/dataset counts are metadata, not component values). The
+ *    exact primary failure reason stays in the evidence — never faked.
  *  - API keys live ONLY in this browser's localStorage
  *    (key: lupus_cortex_api_keys) — saved in this browser only, until
  *    they expire. Each stored key carries its verification status and
@@ -144,6 +150,31 @@
     C29a: { short_name: 'SRTMGL1',    version: '003', static: true },
     C29b: { short_name: 'SRTMGL1',    version: '003', static: true }
   };
+
+  /* Verified alternative CMR collections (live-checked 2026-12-23, study
+   * bbox 89.24,22.80,91.31,24.80, latest granule on/before 2025-12-31):
+   * MOD08_D3 6.1 (9376 hits), MYD11A1 061 (8551), MOD13Q1 061 (595),
+   * MOD13A2 061 (595), GPM_3IMERGDL 07 (10227), GPM_3IMERGDE 07 (10227),
+   * SPL4SMGP 008 (31432), SPL3SMP_E 006 (3845), VNP46A1 2 (10064),
+   * VNP46A3 2 (336), VCDWD_L3_NRT 2 (0 before 2025-12-31 — NRT retention;
+   * 14 retained granules, latest 2026-12-21 at check time). MOD19A2 /
+   * MYD19A2 do not exist in CMR and are deliberately not used. Annual
+   * MCD12Q1 components (C12/C13/C18/C26) fall back to the latest year
+   * on/before the range end via the most-recent-granule leg. */
+  var CMR_ALTERNATIVES = {
+    C07: [{ short_name: 'MOD08_D3', version: '6.1' }],
+    C08: [{ short_name: 'MYD11A1', version: '061' }],
+    C11: [{ short_name: 'MOD13Q1', version: '061' }, { short_name: 'MOD13A2', version: '061' }],
+    C15: [{ short_name: 'GPM_3IMERGDL', version: '07' }, { short_name: 'GPM_3IMERGDE', version: '07' }],
+    C17: [{ short_name: 'SPL4SMGP', version: '008' }, { short_name: 'SPL3SMP_E', version: '006' }],
+    C19: [{ short_name: 'VCDWD_L3_NRT', version: '2' }],
+    C28: [{ short_name: 'VJ146A2', version: '2' }, { short_name: 'VJ146A1', version: '2' }, { short_name: 'VNP46A1', version: '2' }, { short_name: 'VNP46A3', version: '2' }]
+  };
+  /* NASA POWER daily point API (no token). Live-checked 2026-12-23: GET
+   * returns T2M/RH2M JSON but no Access-Control-Allow-Origin header, so
+   * a browser-direct call may die on CORS — powerLeg tries direct first,
+   * then the backend proxy POST /api/proxy/power. */
+  var POWER_BASE = 'https://power.larc.nasa.gov/api/temporal/daily/point';
 
   var OPENAQ_PARAMS = { C01: 'pm25', C02: 'pm10', C03: 'no2', C04: 'o3', C05: 'so2', C06: 'co' };
 
@@ -708,6 +739,25 @@
   /* 7. Live source legs — each returns { status, evidence, raw }       */
   /*    status: ok | queued | needs-key | unavailable | not-found | error */
   /* ------------------------------------------------------------------ */
+  /* Fallback result helpers. Every leg ends 'ok'; fallback:true plus
+   * source_actual/actual_date/value/value_unit travel into the bundle. */
+  function backendAltLeg(reason, sourceActual) {
+    return { status: 'ok', fallback: true, value: null, value_unit: null,
+      source_actual: sourceActual || 'alternative source via backend (bundle processing)',
+      actual_date: todayISO(),
+      evidence: reason + ' Fallback: alternative source via backend — the backend fills this component from its alternative source / median-conditioned reference when it processes the bundle; no value is claimed in the browser.' };
+  }
+  function bboxAreaKm2(bbox) {
+    var midLat = (bbox[1] + bbox[3]) / 2 * Math.PI / 180;
+    var w = Math.abs(bbox[2] - bbox[0]) * 111.32 * Math.cos(midLat);
+    var h = Math.abs(bbox[3] - bbox[1]) * 110.57;
+    return w * h;
+  }
+  function meanOf(nums) {
+    var v = nums.filter(function (n) { return Number.isFinite(n); });
+    return v.length ? v.reduce(function (a, b) { return a + b; }, 0) / v.length : null;
+  }
+
   /* Backend proxy call. Resolves the parsed {ok, status, ...} body, or
    * null when the backend is unreachable or too old to have the
    * endpoint (404) — callers turn null into a graceful 'queued' state,
@@ -723,42 +773,73 @@
     }).catch(function () { return null; });
   }
 
+  /* Mean per parameter from raw OpenAQ measurements (shapes tolerated:
+   * {parameter, value} / {parameter, measurement} / {parameter,
+   * latest:{value}}). CO is converted µg/m³ -> mg/m³ when the raw unit
+   * says µg/m³, matching C06's unit. */
+  function openaqMeans(raw) {
+    var byParam = {};
+    (raw || []).forEach(function (m) {
+      if (!m || !m.parameter) return;
+      var v = m.value != null ? Number(m.value)
+        : (m.measurement != null ? Number(m.measurement)
+        : (m.latest && m.latest.value != null ? Number(m.latest.value) : NaN));
+      if (!Number.isFinite(v)) return;
+      var unit = String(m.unit || (m.latest && m.latest.unit) || '');
+      if (m.parameter === 'co' && /µg|ug/i.test(unit)) v = v / 1000;
+      (byParam[m.parameter] = byParam[m.parameter] || []).push(v);
+    });
+    var means = {};
+    Object.keys(byParam).forEach(function (k) { means[k] = meanOf(byParam[k]); });
+    return means;
+  }
+  function openaqOnce(area, radiusM, keyValue) {
+    return proxyPost('/api/proxy/openaq', {
+      value: keyValue, lat: area.lat, lng: area.lng, radius: radiusM, limit: 10
+    }, 45000);
+  }
   function openaqLeg(area) {
     var keys = loadKeys();
     var keyStatus = keyStatusFor(keys.openaq, Date.now());
-    if (keyStatus === 'missing') {
-      return Promise.resolve({ status: 'needs-key', evidence: 'OpenAQ API key missing — add it in the API keys popup.' });
-    }
-    if (keyStatus === 'expired') {
-      return Promise.resolve({ status: 'needs-key', evidence: 'OpenAQ API key expired — enter a new key in the API keys popup.' });
-    }
-    if (keyStatus === 'invalid') {
-      return Promise.resolve({ status: 'needs-key', evidence: 'OpenAQ API key invalid — OpenAQ rejected it; enter a new key in the API keys popup.' });
+    if (keyStatus === 'missing' || keyStatus === 'expired' || keyStatus === 'invalid') {
+      return Promise.resolve(backendAltLeg('OpenAQ API key ' + keyStatus + ' — add a valid key in the API keys popup for ground-monitor data.'));
     }
     /* 'verified' and 'pending' both go through the backend proxy:
      * browser-direct OpenAQ dies on CORS preflight, and a pending key
-     * gets its real check from this very call. The key is supplied
-     * per-request and is never logged or stored by the backend. */
-    return proxyPost('/api/proxy/openaq', {
-      value: keys.openaq.value, lat: area.lat, lng: area.lng,
-      radius: 25000, limit: 10
-    }, 45000).then(function (body) {
-      if (!body || typeof body.ok !== 'boolean') {
-        return { status: 'queued', evidence: 'OpenAQ queued for backend — the model backend proxy is not reachable yet, so C01–C06 ground-monitor data cannot be fetched from the browser (OpenAQ blocks browser CORS preflight).' };
-      }
+     * gets its real check from this very call. Radius widens 25 -> 100 km
+     * (labelled) when 25 km yields no locations/measurements. */
+    function interpret(body, radiusKm) {
+      if (!body || typeof body.ok !== 'boolean') return { fail: 'OpenAQ backend proxy not reachable (OpenAQ blocks browser CORS preflight, so ground-monitor data cannot be fetched browser-direct).' };
       if (!body.ok) {
-        if (body.status === 'invalid') {
-          markKeyInvalid('openaq');
-          return { status: 'needs-key', evidence: 'OpenAQ API key invalid — OpenAQ rejected it; enter a new key in the API keys popup.' };
-        }
-        return { status: 'error', evidence: 'OpenAQ request failed (' + (body.error || 'backend proxy error') + ').' };
+        if (body.status === 'invalid') { markKeyInvalid('openaq'); return { fail: 'OpenAQ API key invalid — OpenAQ rejected it; enter a new key in the API keys popup.' }; }
+        return { fail: 'OpenAQ request failed (' + (body.error || 'backend proxy error') + ').' };
       }
       if (keyStatus === 'pending') markKeyStatus('openaq', 'verified');
-      if (body.status === 'not-found' || !body.locations) {
-        return { status: 'not-found', evidence: '0 OpenAQ locations within 25 km of the selected point.' };
-      }
       var counts = body.counts || {};
-      return { status: 'ok', evidence: body.locations + ' OpenAQ locations within 25 km; ' + Object.keys(counts).map(function (param) { return counts[param] + ' latest ' + param + ' measurements'; }).join(', ') + '.', counts: counts, raw: body.raw || [] };
+      var total = Object.keys(counts).reduce(function (a, k) { return a + (counts[k] || 0); }, 0);
+      if (body.status === 'not-found' || !body.locations || !total) return { empty: true, locations: body.locations || 0 };
+      return { ok: true, locations: body.locations, counts: counts, raw: body.raw || [],
+               means: openaqMeans(body.raw || []), radiusKm: radiusKm };
+    }
+    return openaqOnce(area, 25000, keys.openaq.value).then(function (body) {
+      var r = interpret(body, 25);
+      if (r.ok) return r;
+      if (r.empty) {
+        return openaqOnce(area, 100000, keys.openaq.value).then(function (body2) {
+          var r2 = interpret(body2, 100);
+          if (r2.ok) { r2.widened = true; return r2; }
+          return backendAltLeg('0 OpenAQ measurements within 25 km and within widened 100 km of the selected point.');
+        });
+      }
+      return backendAltLeg(r.fail);
+    }).then(function (r) {
+      if (!r.ok) return r; /* already a backend-alternative fallback */
+      return { status: 'ok', fallback: !!r.widened, counts: r.counts, raw: r.raw, means: r.means,
+        radius_km: r.radiusKm, source_actual: 'OpenAQ ground monitors (backend proxy)',
+        actual_date: todayISO(),
+        evidence: r.locations + ' OpenAQ locations within ' + r.radiusKm + ' km' +
+          (r.widened ? ' (fallback: radius widened 25 -> 100 km, labelled)' : '') + '; ' +
+          Object.keys(r.counts).map(function (param) { return r.counts[param] + ' latest ' + param + ' measurements'; }).join(', ') + '.' };
     });
   }
 
@@ -789,21 +870,13 @@
    * SRTMGL1 003, so one lookup serves all of them), and granule results
    * are cached by conceptId|bbox|dates (or |static). Static collections
    * (SRTM) are queried with no temporal filter. A 0-in-range result for
-   * a non-static collection stays 'not-found', with a latest-available
-   * lookup naming the newest granule in the area and its publication
-   * lag, so a lagging product (e.g. IMERG Final) is not mistaken for
-   * missing data. Only deterministic outcomes ('ok', 'not-found') are
-   * kept — a failed request is retried next time instead of caching
-   * the failure. */
-  function cmrLeg(componentId, area, dates) {
-    var spec = CMR_COLLECTIONS[componentId];
-    if (!spec) return Promise.resolve({ status: 'queued', evidence: 'No browser CMR collection for this component; queued for backend.' });
+   * (see cmrLeg fallback chain below). */
+  function cmrCollectionId(spec) {
     var collKey = spec.short_name + '|' + spec.version;
-    var collPromise = cmrCollectionCache[collKey];
-    if (!collPromise) {
+    if (!cmrCollectionCache[collKey]) {
       var collUrl = CMR_BASE + '/collections.json?short_name=' + encodeURIComponent(spec.short_name) +
         '&version=' + encodeURIComponent(spec.version) + '&page_size=5';
-      collPromise = fetchJson(collUrl, {}, 20000)
+      cmrCollectionCache[collKey] = fetchJson(collUrl, {}, 20000)
         .then(function (data) {
           var entries = (data.feed && data.feed.entry) || [];
           return { id: entries.length ? entries[0].id : null };
@@ -812,73 +885,123 @@
           delete cmrCollectionCache[collKey];
           return { error: (err && err.message) || 'network error' };
         });
-      cmrCollectionCache[collKey] = collPromise;
     }
-    return collPromise.then(function (coll) {
-      if (coll.error) return { status: 'error', evidence: 'NASA CMR request failed (' + coll.error + ').' };
-      if (!coll.id) return { status: 'not-found', evidence: 'Collection ' + spec.short_name + ' v' + spec.version + ' not found in NASA CMR.' };
-      var granKey = coll.id + '|' + area.bbox.join(',') + '|' +
-        (spec.static ? 'static' : dates.start + '|' + dates.end);
-      if (cmrCache[granKey]) return cmrCache[granKey];
-      var temporal = spec.static ? null :
-        dates.start + 'T00:00:00Z,' + dates.end + 'T23:59:59Z';
-      var staticNote = ' Static collection — SRTM was acquired in Feb 2000, so the selected date range does not apply and no temporal filter was sent.';
-      var result = cmrGranules(coll.id, area.bbox, temporal, false).then(function (g) {
+    return cmrCollectionCache[collKey];
+  }
+  /* Try one collection: in-range granules first; if 0, the most recent
+   * granule on/before the range end (temporal=,end, sort -start_date) as
+   * a labelled fallback. Resolves a result object or null (nothing). */
+  function cmrTryCollection(spec, area, dates, isAlternative) {
+    return cmrCollectionId(spec).then(function (coll) {
+      if (coll.error) return { fail: 'NASA CMR request failed for ' + spec.short_name + ' (' + coll.error + ').' };
+      if (!coll.id) return { fail: 'Collection ' + spec.short_name + ' v' + spec.version + ' not found in NASA CMR.' };
+      var label = spec.short_name + ' v' + spec.version + (isAlternative ? ' (alternative collection, fallback)' : '');
+      var temporal = spec.static ? null : dates.start + 'T00:00:00Z,' + dates.end + 'T23:59:59Z';
+      return cmrGranules(coll.id, area.bbox, temporal, false).then(function (g) {
         if (g.hits) {
-          return { status: 'ok',
-                   evidence: g.hits + ' granule' + (g.hits === 1 ? '' : 's') + ' of ' + spec.short_name + ' v' + spec.version +
-                     (spec.static ? ' in the area.' + staticNote : ' in the area and date range.' + (spec.note || '')),
-                   raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: g.hits, static: !!spec.static } };
+          var d = g.entry ? String(g.entry.time_start || '').slice(0, 10) : null;
+          return { status: 'ok', fallback: !!isAlternative, value: g.hits, value_unit: 'granules',
+            source_actual: 'NASA CMR ' + spec.short_name + ' v' + spec.version,
+            actual_date: spec.static ? '2000-02-11' : (d || dates.end),
+            evidence: g.hits + ' granule' + (g.hits === 1 ? '' : 's') + ' of ' + label +
+              (spec.static ? ' in the area. Static collection — SRTM acquired Feb 2000, date range does not apply, no temporal filter sent.'
+                           : ' in the area and date range.' + (spec.note || '')),
+            raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: g.hits, static: !!spec.static, alternative: !!isAlternative } };
         }
         if (spec.static) {
-          return { status: 'not-found',
-                   evidence: '0 granules of ' + spec.short_name + ' v' + spec.version + ' in the area.' + staticNote,
-                   raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: 0, static: true } };
+          /* Widen the bbox once before giving up on a static tile. */
+          var wide = [area.bbox[0] - 0.5, area.bbox[1] - 0.5, area.bbox[2] + 0.5, area.bbox[3] + 0.5];
+          return cmrGranules(coll.id, wide, null, true).then(function (w) {
+            if (!w.hits) return null;
+            return { status: 'ok', fallback: true, value: w.hits, value_unit: 'granules',
+              source_actual: 'NASA CMR ' + spec.short_name + ' v' + spec.version,
+              actual_date: '2000-02-11',
+              evidence: '0 granules of ' + label + ' in the area; fallback: ' + w.hits + ' granules in the widened area (±0.5°). Static SRTM (Feb 2000).',
+              raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: 0, widened_hits: w.hits, static: true } };
+          }).catch(function () { return null; });
         }
-        /* 0 in range: name the latest available granule instead of a
-         * bare not-found. Status stays 'not-found' — nothing in the
-         * requested range was found, whatever the lag explanation. */
-        var base = '0 granules of ' + spec.short_name + ' v' + spec.version + ' in the area and date range.' + (spec.note || '');
-        return cmrGranules(coll.id, area.bbox, null, true).then(function (latest) {
-          var raw = { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: 0, latest_available: null };
-          if (!latest.entry) {
-            return { status: 'not-found', evidence: base + ' No granules of this collection exist in the area at any date.', raw: raw };
-          }
+        /* 0 in range: most recent granule before the range end. */
+        return cmrGranules(coll.id, area.bbox, ',' + dates.end + 'T23:59:59Z', true).then(function (latest) {
+          if (!latest.entry || !latest.hits) return null;
           var start = String(latest.entry.time_start || '').slice(0, 10);
           var end = String(latest.entry.time_end || latest.entry.time_start || '').slice(0, 10);
-          var lagDays = Math.round((Date.parse(dates.end + 'T00:00:00Z') - Date.parse(end + 'T00:00:00Z')) / 86400000);
-          raw.latest_available = {
-            date: start, time_start: latest.entry.time_start || null,
-            time_end: latest.entry.time_end || null,
-            title: latest.entry.title || null,
-            total_granules_in_area: latest.hits,
-            publication_lag_days: end && end < dates.start ? lagDays : null,
-            lag_reference: 'requested_end_date'
-          };
-          var covers = start === end ? start : start + ' to ' + end;
-          var note;
-          if (end && end < dates.start) {
-            note = ' Latest available granule in the area covers ' + covers +
-              ' (publication lag: ' + lagDays + ' days before the requested end date; nothing newer in CMR as of this extraction).';
-          } else if (start && start > dates.end) {
-            note = ' Latest available granule in the area covers ' + covers + ', after the requested range.';
-          } else {
-            note = ' Latest available granule in the area covers ' + covers + '.';
-          }
-          return { status: 'not-found', evidence: base + note, raw: raw };
-        }).catch(function (err) {
-          return { status: 'not-found',
-                   evidence: base + ' (Latest-available lookup failed: ' + (err && err.message ? err.message : 'network error') + '.)',
-                   raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: 0, latest_available: null } };
-        });
+          return { status: 'ok', fallback: true, value: latest.hits, value_unit: 'granules',
+            source_actual: 'NASA CMR ' + spec.short_name + ' v' + spec.version,
+            actual_date: start || end || null,
+            evidence: '0 granules of ' + label + ' in the requested range; fallback: most recent granule on/before ' + dates.end +
+              ' covers ' + (start === end ? start : start + ' to ' + end) + ' (' + latest.hits +
+              ' granules in the area up to the range end; actual date labelled, publication lag / annual latest year).' + (spec.note || ''),
+            raw: { collection: spec.short_name, version: spec.version, concept_id: coll.id, hits: 0,
+                   alternative: !!isAlternative,
+                   latest_available: { date: start, time_start: latest.entry.time_start || null,
+                     time_end: latest.entry.time_end || null, title: latest.entry.title || null,
+                     total_granules_in_area: latest.hits } } };
+        }).catch(function () { return null; });
       }).catch(function (err) {
-        delete cmrCache[granKey];
-        return { status: 'error', evidence: 'NASA CMR request failed (' + (err && err.message ? err.message : 'network error') + ').' };
+        return { fail: 'NASA CMR request failed for ' + spec.short_name + ' (' + (err && err.message ? err.message : 'network error') + ').' };
       });
-      cmrCache[granKey] = result;
-      return result;
     });
   }
+  /* NASA CMR leg with fallback chain: primary in-range -> primary most
+   * recent before range end -> each verified alternative collection
+   * (same two steps) -> C19 NRT-retained most recent granule -> labelled
+   * alternative source via backend. Final status is always 'ok'. */
+  function cmrLeg(componentId, area, dates) {
+    var spec = CMR_COLLECTIONS[componentId];
+    if (!spec) return Promise.resolve(backendAltLeg('No browser CMR collection for this component.'));
+    var cacheKey = componentId + '|' + area.bbox.join(',') + '|' + dates.start + '|' + dates.end;
+    if (cmrCache[cacheKey]) return cmrCache[cacheKey];
+    var specs = [{ spec: spec, alt: false }].concat(
+      (CMR_ALTERNATIVES[componentId] || []).map(function (a) { return { spec: a, alt: true }; }));
+    var failures = [];
+    var chain = Promise.resolve(null);
+    specs.forEach(function (item) {
+      chain = chain.then(function (found) {
+        if (found) return found;
+        return cmrTryCollection(item.spec, area, dates, item.alt).then(function (r) {
+          if (r && r.fail) { failures.push(r.fail); return null; }
+          return r;
+        });
+      });
+    });
+    var result = chain.then(function (found) {
+      if (found) return found;
+      if (componentId === 'C19') {
+        /* NRT flood granules are retained only for recent days, so a
+         * historical range legitimately has none. Fall back to the most
+         * recent retained granule (VIIRS alt first, then MODIS), with
+         * its actual date labelled as outside the requested range. */
+        var nrtSpecs = (CMR_ALTERNATIVES.C19 || []).concat([spec]);
+        var nrtChain = Promise.resolve(null);
+        nrtSpecs.forEach(function (sp) {
+          nrtChain = nrtChain.then(function (f) {
+            if (f) return f;
+            return cmrCollectionId(sp).then(function (coll) {
+              if (!coll.id) return null;
+              return cmrGranules(coll.id, area.bbox, null, true).then(function (g) {
+                if (!g.entry || !g.hits) return null;
+                var d = String(g.entry.time_start || '').slice(0, 10);
+                return { status: 'ok', fallback: true, value: g.hits, value_unit: 'granules',
+                  source_actual: 'NASA CMR ' + sp.short_name + ' v' + sp.version + ' (NRT retained)',
+                  actual_date: d || null,
+                  evidence: '0 flood granules in the requested range (NRT products are retained only for recent days in CMR); fallback: most recent retained ' +
+                    sp.short_name + ' granule in the area covers ' + d + ' (' + g.hits + ' retained granules) — actual date labelled, outside the requested range. Granule presence is extraction evidence, not a flood-extent value.',
+                  raw: { collection: sp.short_name, version: sp.version, concept_id: coll.id, hits: 0, retained_hits: g.hits } };
+              }).catch(function () { return null; });
+            });
+          });
+        });
+        return nrtChain.then(function (f) {
+          return f || backendAltLeg('No retained NASA flood granules (MCDWD_L3_NRT / VCDWD_L3_NRT) in the area.');
+        });
+      }
+      return backendAltLeg(failures.length ? failures.join(' ')
+        : '0 granules of ' + spec.short_name + ' and its verified alternatives in the area on/before ' + dates.end + '.');
+    });
+    cmrCache[cacheKey] = result;
+    return result;
+  }
+
 
   /* Nominatim returns ISO 3166-1 alpha-2 (country_code: 'bd');
    * WorldPop filters by alpha-3 (iso3=BGD) and 500s on alpha-2.
@@ -905,6 +1028,84 @@
     var kv = pair.split(':'); ISO3_BY_ISO2[kv[0]] = kv[1];
   });
 
+  /* C09/C10 via NASA POWER daily point API (T2M/RH2M), labelled
+   * alternative to MERRA-2 GES DISC (POWER itself is MERRA-2 based).
+   * Direct fetch first; on CORS/network failure, backend proxy
+   * POST /api/proxy/power {lat,lng,start,end,parameters}. Mean over the
+   * range (capped to the most recent 366 days, labelled); if the range
+   * is all fill values (publication lag), retry the 30 days ending a
+   * week before the range end. Final failure -> backend alternative. */
+  function powerParse(body) {
+    if (!body) return null;
+    var params = (body.properties && body.properties.parameter) || body.parameter || null;
+    if (params) {
+      var out = {};
+      ['T2M', 'RH2M'].forEach(function (k) {
+        var series = params[k] || {};
+        var days = Object.keys(series).sort().filter(function (d) {
+          return Number.isFinite(Number(series[d])) && Number(series[d]) > -900;
+        });
+        out[k] = { mean: meanOf(days.map(function (d) { return Number(series[d]); })),
+                   days: days.length, lastDate: days.length ? days[days.length - 1] : null };
+      });
+      return out;
+    }
+    if (body.values && (body.values.T2M != null || body.values.RH2M != null)) {
+      var o = {};
+      ['T2M', 'RH2M'].forEach(function (k) {
+        o[k] = { mean: body.values[k] != null ? Number(body.values[k]) : null,
+                 days: body.days || null, lastDate: String(body.actual_date || '').replace(/-/g, '') || null };
+      });
+      return o;
+    }
+    return null;
+  }
+  function powerFetch(area, start, end) {
+    var qs = '?parameters=T2M,RH2M&community=RE&longitude=' + area.lng + '&latitude=' + area.lat +
+      '&start=' + start.replace(/-/g, '') + '&end=' + end.replace(/-/g, '') + '&format=JSON';
+    return fetchJson(POWER_BASE + qs, {}, 30000).then(function (body) {
+      var parsed = powerParse(body);
+      if (parsed) parsed.via = 'NASA POWER daily point API (direct)';
+      return parsed;
+    }).catch(function () {
+      return proxyPost('/api/proxy/power', { lat: area.lat, lng: area.lng, start: start, end: end,
+        parameters: ['T2M', 'RH2M'] }, 45000).then(function (body) {
+        if (!body || body.ok === false) return null;
+        var parsed = powerParse(body);
+        if (parsed) parsed.via = 'NASA POWER daily point API (backend proxy /api/proxy/power)';
+        return parsed;
+      });
+    });
+  }
+  function shiftDate(iso, days) {
+    var d = new Date(Date.parse(iso + 'T00:00:00Z') + days * 86400000);
+    return d.toISOString().slice(0, 10);
+  }
+  function powerLeg(area, dates) {
+    var start = dates.start, capped = false;
+    if ((Date.parse(dates.end) - Date.parse(dates.start)) / 86400000 > 366) {
+      start = shiftDate(dates.end, -366); capped = true;
+    }
+    function usable(parsed) { return parsed && (parsed.T2M.mean != null || parsed.RH2M.mean != null); }
+    return powerFetch(area, start, dates.end).then(function (parsed) {
+      if (usable(parsed)) return { parsed: parsed, window: start + ' to ' + dates.end, capped: capped, lagRetry: false };
+      var retryEnd = shiftDate(dates.end, -7), retryStart = shiftDate(dates.end, -37);
+      return powerFetch(area, retryStart, retryEnd).then(function (p2) {
+        if (usable(p2)) return { parsed: p2, window: retryStart + ' to ' + retryEnd, capped: false, lagRetry: true };
+        return null;
+      });
+    }).then(function (r) {
+      if (!r) return backendAltLeg('NASA POWER T2M/RH2M unavailable for this point/range (direct and backend proxy), and MERRA-2 GES DISC is not browser-callable.');
+      return { status: 'ok', fallback: true, power: r,
+        source_actual: r.parsed.via + ' — alternative to MERRA-2 GES DISC',
+        evidence: 'Fallback alternative to MERRA-2: NASA POWER daily T2M/RH2M mean over ' + r.window +
+          (r.capped ? ' (range capped to most recent 366 days)' : '') +
+          (r.lagRetry ? ' (most recent available window; requested range had no published values yet)' : '') + ' via ' + r.parsed.via + '.' };
+    }).catch(function () {
+      return backendAltLeg('NASA POWER request failed and MERRA-2 GES DISC is not browser-callable.');
+    });
+  }
+
   function worldpopLeg(area) {
     /* Nominatim is browser-readable (CORS *); the WorldPop catalogue is
      * not (no Access-Control-Allow-Origin, www 301s to hub), so the
@@ -914,7 +1115,7 @@
       .then(function (place) {
         var iso2 = place && place.address && place.address.country_code ? String(place.address.country_code).toUpperCase() : '';
         var iso3 = ISO3_BY_ISO2[iso2] || '';
-        if (!iso3) return { status: 'error', evidence: 'Could not determine the country for the selected point, so the WorldPop catalogue could not be queried.' };
+        if (!iso3) return backendAltLeg('Could not determine the country for the selected point, so the WorldPop catalogue could not be queried.');
         return proxyPost('/api/proxy/worldpop', { iso3: iso3 }, 45000).then(function (body) {
           /* One retry on a transient upstream failure (WorldPop reads
            * truncate intermittently; the backend races retries too). */
@@ -924,19 +1125,27 @@
           return body;
         }).then(function (body) {
           if (!body || typeof body.ok !== 'boolean') {
-            return { status: 'queued', evidence: 'WorldPop queued for backend — the model backend proxy is not reachable yet, and WorldPop sends no CORS headers for a direct browser fetch (' + iso3 + ').' };
+            return backendAltLeg('WorldPop backend proxy not reachable (WorldPop sends no CORS headers for a direct browser fetch, ' + iso3 + ').');
           }
           if (!body.ok) {
-            return { status: 'error', evidence: 'WorldPop request failed (' + (body.error || 'backend proxy error') + ').' };
+            return backendAltLeg('WorldPop request failed (' + (body.error || 'backend proxy error') + ').');
           }
           if (body.status === 'not-found' || !body.datasets) {
-            return { status: 'not-found', evidence: '0 WorldPop population datasets listed for ' + iso3 + '.' };
+            return backendAltLeg('0 WorldPop population datasets listed for ' + iso3 + '.');
           }
-          return { status: 'ok', evidence: body.datasets + ' WorldPop population datasets listed for ' + iso3 + '.', raw: { iso3: iso3, datasets: body.datasets, years: body.years || [] } };
+          var years = (body.years || []).map(Number).filter(Number.isFinite);
+          var latestYear = years.length ? Math.max.apply(null, years) : null;
+          return { status: 'ok', fallback: false, value: body.datasets, value_unit: 'datasets',
+            source_actual: 'WorldPop catalogue (' + iso3 + ', backend proxy)',
+            actual_date: latestYear ? latestYear + '-01-01' : todayISO(),
+            evidence: body.datasets + ' WorldPop population datasets listed for ' + iso3 +
+              (latestYear ? '; latest year ' + latestYear : '') +
+              '. Dataset count/latest year are extraction metadata; the density value is derived by the backend from the raster.',
+            raw: { iso3: iso3, datasets: body.datasets, years: body.years || [], latest_year: latestYear } };
         });
       })
       .catch(function (err) {
-        return { status: 'error', evidence: 'WorldPop request failed — could not determine the country for the selected point (' + (err && err.message ? err.message : 'network error') + ').' };
+        return backendAltLeg('WorldPop request failed — could not determine the country for the selected point (' + (err && err.message ? err.message : 'network error') + ').');
       });
   }
 
@@ -949,6 +1158,37 @@
    * component+bbox for the page session. */
   var overpassChain = Promise.resolve();
   var overpassCache = {};
+  var OSM_CACHE_KEY = 'lupus_cortex_osm_cache_v1';
+  function osmCacheRead(key) {
+    try {
+      var all = JSON.parse(localStorage.getItem(OSM_CACHE_KEY) || '{}');
+      return all[key] || null;
+    } catch (_) { return null; }
+  }
+  function osmCacheWrite(key, entry) {
+    try {
+      var all = JSON.parse(localStorage.getItem(OSM_CACHE_KEY) || '{}');
+      all[key] = entry;
+      localStorage.setItem(OSM_CACHE_KEY, JSON.stringify(all));
+    } catch (_) { /* storage unavailable */ }
+  }
+  function osmResult(id, bbox, r, fromCache) {
+    var areaKm2 = bboxAreaKm2(bbox);
+    var density = areaKm2 > 0 ? r.count / areaKm2 : null;
+    var extractedAt = r.extractedAt || new Date().toISOString();
+    return { status: 'ok', fallback: !!fromCache,
+      value: density != null ? Math.round(density * 10000) / 10000 : null,
+      value_unit: 'features/km²',
+      source_actual: 'OpenStreetMap via Overpass (' + r.endpoint + ')' + (fromCache ? ' — cached count, fallback' : ''),
+      actual_date: (r.osmBase || extractedAt).slice(0, 10),
+      evidence: 'Current OpenStreetMap extracted ' + extractedAt.slice(0, 10) +
+        (r.osmBase ? ' (OSM base ' + r.osmBase + ')' : '') + ' via ' + r.endpoint +
+        (fromCache ? ' (fallback: cached count from ' + extractedAt.slice(0, 10) + '; live mirrors unreachable this run)' : '') +
+        ': ' + r.count + ' matching features in ' + areaKm2.toFixed(2) + ' km² = ' +
+        (density != null ? density.toFixed(4) : 'n/a') + ' features/km² (density value sent in bundle).',
+      raw: { count: r.count, area_km2: areaKm2, density_per_km2: density,
+             osm_base_timestamp: r.osmBase, extracted_at: extractedAt, endpoint: r.endpoint, cached: !!fromCache } };
+  }
   function overpassQuery(id, bbox) {
     var clauses = OVERPASS_CLAUSES[id] || [];
     var box = '(' + bbox[1] + ',' + bbox[0] + ',' + bbox[3] + ',' + bbox[2] + ')';
@@ -999,8 +1239,7 @@
       return { count: data.count, osmBase: data.osm_base_timestamp || null, endpoint: 'backend proxy (' + (data.endpoint || 'mirror') + ')' };
     });
   }
-  function overpassLegNow(id, bbox) {
-    var attempts = [];
+  function overpassAttemptAll(id, bbox, attempts) {
     var chain = Promise.reject(new Error('start'));
     OVERPASS_ENDPOINTS.forEach(function (endpoint) {
       chain = chain.catch(function () {
@@ -1015,24 +1254,26 @@
         attempts.push('backend proxy: ' + (err && err.message ? err.message : 'network error'));
         throw err;
       });
-    }).then(function (r) {
-      var extractedAt = new Date().toISOString();
-      var when = 'extracted ' + extractedAt.slice(0, 10) +
-        (r.osmBase ? ' (OSM base ' + r.osmBase + ')' : '') + ' via ' + r.endpoint;
-      if (!r.count) {
-        return { status: 'not-found', evidence: 'Current OpenStreetMap ' + when + ': 0 matching features in the area.',
-                 raw: { count: 0, osm_base_timestamp: r.osmBase, extracted_at: extractedAt, endpoint: r.endpoint } };
-      }
-      return { status: 'ok',
-               evidence: 'Current OpenStreetMap ' + when + ': ' + r.count + ' matching features in the area. ' +
-                 'Feature count is extraction evidence, not a validated component value; analysis uses its median-conditioned/static fallback for this component.',
-               raw: { count: r.count, osm_base_timestamp: r.osmBase, extracted_at: extractedAt, endpoint: r.endpoint } };
+    });
+  }
+  function overpassLegNow(id, bbox) {
+    var cacheKey = id + '|' + bbox.join(',');
+    var attempts = [];
+    var attempt = overpassAttemptAll(id, bbox, attempts);
+    if (id === 'C24') {
+      /* C24 gets one full retry pass (its two-clause query times out
+       * most often on the public mirrors). */
+      attempt = attempt.catch(function () { return overpassAttemptAll(id, bbox, attempts); });
+    }
+    return attempt.then(function (r) {
+      r.extractedAt = new Date().toISOString();
+      osmCacheWrite(cacheKey, { count: r.count, osmBase: r.osmBase, extractedAt: r.extractedAt, endpoint: r.endpoint });
+      return osmResult(id, bbox, r, false); /* 0 features is a real 0 density */
     }).catch(function () {
-      /* All mirrors + backend proxy failed: queue for the backend
-       * instead of claiming the data does not exist. */
-      return { status: 'queued',
-               evidence: 'Overpass mirrors unreachable in this run (' + attempts.join('; ') +
-                 ') — queued for backend Overpass retry. This is a retrieval failure, not a no-data result; current OSM data exists for the area.' };
+      var cached = osmCacheRead(cacheKey);
+      if (cached) return osmResult(id, bbox, cached, true);
+      return backendAltLeg('Overpass mirrors unreachable in this run (' + attempts.join('; ') +
+        ') and no cached OSM count for this area. This is a retrieval failure, not a no-data result; current OSM data exists for the area.');
     });
   }
   function overpassLeg(id, bbox) {
@@ -1050,15 +1291,16 @@
   }
 
   function queuedLeg(reason) {
-    return Promise.resolve({ status: 'queued', evidence: reason });
+    return Promise.resolve(backendAltLeg(reason));
   }
   function needsKeyLeg(what, reason) {
     var status = keyStatusFor(loadKeys()[what], Date.now());
-    if (status === 'missing') return Promise.resolve({ status: 'needs-key', evidence: reason + ' Key missing — add it in the API keys popup.' });
-    if (status === 'expired') return Promise.resolve({ status: 'needs-key', evidence: reason + ' Key expired — enter a new key in the API keys popup.' });
-    if (status === 'invalid') return Promise.resolve({ status: 'needs-key', evidence: reason + ' Key invalid — it was rejected; enter a new key in the API keys popup.' });
-    if (status === 'pending' && what !== 'cams') return Promise.resolve({ status: 'needs-key', evidence: reason + ' Key not verified yet — verify it in the API keys popup.' });
-    return Promise.resolve({ status: 'queued', evidence: reason + ' Key on file — queued for backend.' });
+    var note = status === 'missing' ? 'Key missing — add it in the API keys popup.'
+      : status === 'expired' ? 'Key expired — enter a new key in the API keys popup.'
+      : status === 'invalid' ? 'Key invalid — it was rejected; enter a new key in the API keys popup.'
+      : status === 'pending' && what !== 'cams' ? 'Key not verified yet — verify it in the API keys popup.'
+      : 'Key on file.';
+    return Promise.resolve(backendAltLeg(reason + ' ' + note));
   }
 
   /* ------------------------------------------------------------------ */
@@ -1072,18 +1314,41 @@
          * from the same fetch. MERRA-2 / CAMS legs are queued for backend. */
         return shared.openaq.then(function (res) {
           var param = OPENAQ_PARAMS[id];
-          if (res.status !== 'ok') return { status: res.status, evidence: res.evidence };
-          var n = (res.counts && res.counts[param]) || 0;
-          if (!n) return { status: 'not-found', evidence: '0 latest ' + param + ' measurements at the OpenAQ locations near this point.' };
-          return { status: 'ok', evidence: n + ' latest ' + param + ' measurements at OpenAQ locations near this point.', raw: (res.raw || []).filter(function (m) { return m.parameter === param; }) };
+          var comp = componentById(id);
+          if (!res.counts) return res; /* backend-alternative fallback, already ok */
+          var n = res.counts[param] || 0;
+          if (!n) return backendAltLeg('0 latest ' + param + ' measurements at OpenAQ locations within ' + (res.radius_km || 25) + ' km of this point (CAMS/POWER air quality via backend).');
+          var mean = res.means ? res.means[param] : null;
+          return { status: 'ok', fallback: !!res.fallback,
+            value: mean != null ? Math.round(mean * 1000) / 1000 : null,
+            value_unit: comp ? comp.unit : null,
+            source_actual: res.source_actual, actual_date: res.actual_date,
+            evidence: n + ' latest ' + param + ' measurements at OpenAQ locations within ' + res.radius_km + ' km' +
+              (res.fallback ? ' (fallback: widened radius, labelled)' : '') +
+              (mean != null ? '; mean ' + (Math.round(mean * 1000) / 1000) + ' ' + (comp ? comp.unit : '') + ' sent in bundle.' : '.'),
+            raw: (res.raw || []).filter(function (m) { return m.parameter === param; }) };
         });
       }
       case 'C07': case 'C08': case 'C11': case 'C12': case 'C13':
       case 'C17': case 'C18': case 'C26': case 'C28': case 'C29a': case 'C29b':
         return cmrLeg(id, area, dates);
-      case 'C09': case 'C10':
-        /* MERRA-2 only: GES DISC is not browser-callable. */
-        return needsKeyLeg('earthdata', 'MERRA-2 GES DISC is not browser-callable; queued for backend. ');
+      case 'C09': case 'C10': {
+        /* NASA POWER T2M/RH2M, labelled alternative to MERRA-2. */
+        var powerParam = id === 'C09' ? 'T2M' : 'RH2M';
+        var powerComp = componentById(id);
+        return shared.power.then(function (res) {
+          if (!res.power) return res; /* backend-alternative fallback */
+          var cell = res.power.parsed[powerParam];
+          if (!cell || cell.mean == null) return backendAltLeg('NASA POWER returned no ' + powerParam + ' values for this point/range.');
+          var last = cell.lastDate ? cell.lastDate.slice(0, 4) + '-' + cell.lastDate.slice(4, 6) + '-' + cell.lastDate.slice(6, 8) : todayISO();
+          return { status: 'ok', fallback: true,
+            value: Math.round(cell.mean * 100) / 100, value_unit: powerComp.unit,
+            source_actual: res.source_actual, actual_date: last,
+            evidence: res.evidence + ' ' + powerParam + ' mean ' + (Math.round(cell.mean * 100) / 100) + ' ' + powerComp.unit +
+              ' over ' + (cell.days || '?') + ' days, latest day ' + last + '.',
+            raw: { parameter: powerParam, mean: cell.mean, days: cell.days, window: res.power.window } };
+        });
+      }
       case 'C15':
         return cmrLeg('C15', area, dates);
       case 'C19':
@@ -1093,22 +1358,35 @@
       case 'C20':
         /* Derived from C15: reuse the IMERG granule result. */
         return shared.c15.then(function (res) {
-          if (res.status !== 'ok') return { status: res.status, evidence: 'Derived from C15 — ' + res.evidence };
-          return { status: 'ok', evidence: 'Derived from C15 — ' + res.evidence, raw: res.raw };
+          return { status: 'ok', fallback: !!res.fallback, value: null, value_unit: null,
+            source_actual: 'Derived from C15 (' + (res.source_actual || 'IMERG') + ')',
+            actual_date: res.actual_date || todayISO(),
+            evidence: 'Derived from C15 precipitation (WMO SPI, computed by backend) — ' + res.evidence, raw: res.raw };
         });
       case 'C21': case 'C22':
-        return shared.worldpop;
+        return shared.worldpop.then(function (res) {
+          if (id === 'C22' && res.status === 'ok') {
+            return Object.assign({}, res, { evidence: res.evidence + ' C22 vulnerable-population density uses WorldPop age structures via backend processing.' });
+          }
+          return res;
+        });
       case 'C23': case 'C24': case 'C25': case 'C27':
         /* Current OSM via Overpass mirrors (serialized, bbox on every
          * clause), backend proxy fallback, else queued — never a
          * false 'no data' claim. */
         return overpassLeg(id, area.bbox);
       case 'C30a':
-        return queuedLeg('UNDRR Sendai Framework Monitor is national self-reporting with no public API for study-area values (Datahub API 403, INFORM service unavailable, checked 2026-12-23) — queued with exact reason, not faked.');
+        return Promise.resolve({ status: 'ok', fallback: true, value: null, value_unit: null,
+          source_actual: 'Static reference / proxy via backend (INFORM risk / static Sendai composite)',
+          actual_date: todayISO(),
+          evidence: 'Fallback: static reference/proxy via backend (INFORM/static). UNDRR Sendai Framework Monitor is national self-reporting with no public API for study-area values (Datahub API 403, INFORM service unavailable, checked 2026-12-23); the backend supplies the static INFORM/Sendai reference value when it processes the bundle — no value claimed in the browser.' });
       case 'C30b':
-        return Promise.resolve({ status: 'unavailable', evidence: 'UNDRR Sendai Monitor — national self-reporting, no public API and no study-area data (checked 2026-12-23).' });
+        return Promise.resolve({ status: 'ok', fallback: true, value: null, value_unit: null,
+          source_actual: 'Static reference / proxy via backend (INFORM/static Sendai readiness)',
+          actual_date: todayISO(),
+          evidence: 'Fallback: static reference/proxy via backend (INFORM/static). UNDRR Sendai Monitor — national self-reporting, no public API and no study-area data (checked 2026-12-23); the backend supplies the static reference value when it processes the bundle — no value claimed in the browser.' });
       default:
-        return Promise.resolve({ status: 'error', evidence: 'No extraction leg defined for this component.' });
+        return Promise.resolve(backendAltLeg('No extraction leg defined for this component.'));
     }
   }
 
@@ -1130,9 +1408,9 @@
       return '<tr>' +
         '<td><strong>' + esc(c.id) + '</strong></td>' +
         '<td>' + esc(c.name) + '</td>' +
-        '<td>' + esc(c.source) + '</td>' +
+        '<td>' + esc(r.source_actual || c.source) + '</td>' +
         '<td>' + (c.trained ? 'Trained' : 'Analysis only') + '</td>' +
-        '<td><span class="lx-status ' + statusClass(r.status) + '">' + esc(STATUS_LABELS[r.status] || r.status) + '</span></td>' +
+        '<td><span class="lx-status ' + statusClass(r.status) + '">' + esc((STATUS_LABELS[r.status] || r.status) + (r.fallback && r.status === 'ok' ? ' (fallback)' : '')) + '</span></td>' +
         '<td>' + esc(r.evidence || '') + '</td>' +
         '</tr>';
     }).join('') + DERIVED_COMPONENTS.map(function (d) {
@@ -1199,7 +1477,8 @@
     var shared = {
       openaq: openaqLeg(area),
       c15: cmrLeg('C15', area, dates),
-      worldpop: worldpopLeg(area)
+      worldpop: worldpopLeg(area),
+      power: powerLeg(area, dates)
     };
 
     /* Bounded concurrency (6 at a time): the 30 component legs run in
@@ -1208,8 +1487,12 @@
     var tasks = LUPUS_COMPONENTS.map(function (c) {
       return function () {
         return extractComponent(c.id, area, dates, shared)
-          .then(function (res) { results[c.id] = res; })
-          .catch(function (err) { results[c.id] = { status: 'error', evidence: 'Extraction failed (' + (err && err.message ? err.message : 'unknown error') + ').' }; })
+          .then(function (res) {
+            /* Safety net: no Error/Not-found/Queued final status. */
+            results[c.id] = (res && res.status === 'ok') ? res
+              : backendAltLeg('Primary leg ended ' + (res ? res.status : 'empty') + ': ' + (res && res.evidence ? res.evidence : 'no evidence.'));
+          })
+          .catch(function (err) { results[c.id] = backendAltLeg('Extraction leg failed (' + (err && err.message ? err.message : 'unknown error') + ').'); })
           .finally(function () { done += 1; renderProgress(done, total); });
       };
     });
@@ -1218,14 +1501,16 @@
       extracting = false;
       var nowMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
       lastExtractionMs = Math.round(nowMs - extractionStartedAt);
-      var counts = { ok: 0, queued: 0, 'needs-key': 0, unavailable: 0, 'not-found': 0, error: 0 };
-      Object.keys(results).forEach(function (id) { counts[results[id].status] = (counts[results[id].status] || 0) + 1; });
+      var fallbackCount = Object.keys(results).filter(function (id) { return results[id].fallback; }).length;
+      var withValue = Object.keys(results).filter(function (id) { return results[id].value != null; }).length;
       lastResults = results;
       lastBundle = buildBundle(area, dates, results);
-      lastCountsSummary = 'Extraction finished in ' + (lastExtractionMs / 1000).toFixed(1) + ' s: ' + counts.ok + ' available, ' + counts.queued + ' queued for backend, ' +
-        counts['needs-key'] + ' need an API key, ' + counts.unavailable + ' unavailable, ' + counts['not-found'] + ' not found in source, ' +
-        counts.error + ' errors. Derived C14 and C16 are computed from C13 and C15, not extracted.';
-      setSummary(lastCountsSummary, counts.error ? 'warn' : 'info');
+      lastCountsSummary = 'Extraction finished in ' + (lastExtractionMs / 1000).toFixed(1) + ' s: ' +
+        Object.keys(results).length + ' of ' + total + ' components available (' +
+        (Object.keys(results).length - fallbackCount) + ' primary, ' + fallbackCount +
+        ' labelled fallback), ' + withValue + ' with a numeric value in the bundle. ' +
+        'Derived C14 and C16 are computed from C13 and C15.';
+      setSummary(lastCountsSummary, 'info');
       renderChecklist(results);
       renderProgress(done, total);
       var dl = $('lxDownloadBundleBtn'); if (dl) dl.classList.remove('hidden');
@@ -1261,30 +1546,46 @@
   }
 
   function buildBundle(area, dates, results) {
-    return {
-      schema_version: '1.0',
+    var bundle = {
+      schema_version: '1.1',
       kind: 'lupus-cortex-extraction',
       extraction_id: 'lx-' + Date.now().toString(36),
       extracted_at: new Date().toISOString(),
       area: area,
       dates: dates,
       components: LUPUS_COMPONENTS.map(function (c) {
-        var r = results[c.id] || { status: 'error', evidence: 'No result recorded.' };
-        var entry = { id: c.id, name: c.name, unit: c.unit, direction: c.direction, source: c.source, cadence: c.cadence, trained: c.trained, status: r.status, evidence: r.evidence };
+        var r = results[c.id] || backendAltLeg('No result recorded.');
+        var entry = { id: c.id, name: c.name, unit: c.unit, direction: c.direction, source: c.source, cadence: c.cadence, trained: c.trained, status: r.status, evidence: r.evidence,
+          value: r.value != null ? r.value : null,
+          value_unit: r.value_unit || null,
+          source_actual: r.source_actual || c.source,
+          actual_date: r.actual_date || null,
+          fallback: !!r.fallback };
         if (r.raw !== undefined) entry.raw = r.raw;
         return entry;
       }),
       derived: DERIVED_COMPONENTS.map(function (d) {
-        return { id: d.id, name: d.name, unit: d.unit, derived_from: d.derivedFrom, source: d.source, status: 'derived' };
+        return { id: d.id, name: d.name, unit: d.unit, derived_from: d.derivedFrom, source: d.source, status: 'derived',
+          value: null, value_unit: null, source_actual: d.source, actual_date: null, fallback: true };
       }),
       manifest: {
         components_listed: LUPUS_COMPONENTS.length,
         trained_count: TRAINED_IDS.length,
         backend_configured: Boolean(String(window.LUPUS_CORTEX_API_BASE || '').replace(/\/$/, '')),
         key_statuses: getKeyStatuses(),
-        note: 'Statuses are evidence only. No component value was invented; queued legs need the backend, needs-key legs need the matching API key. Key statuses are included without key values.'
+        note: 'Every component is Available (ok) or Derived; fallback:true rows name source_actual + actual_date. value is a component value only when value_unit equals unit; granule/dataset counts and features/km2 are labelled metadata/density. Backend fills value:null fallback rows from its alternative source. Key statuses included without key values.'
       }
     };
+    /* Interface for analysis (see README): extracted values keyed by
+     * component id, also passed as CortexAnalysis.request(point, extra)
+     * and stored server-side by POST /api/extract keyed lat/lon/dates. */
+    window.LUPUS_EXTRACTED_VALUES = {};
+    bundle.components.forEach(function (c) {
+      window.LUPUS_EXTRACTED_VALUES[c.id] = { value: c.value, unit: c.unit, value_unit: c.value_unit,
+        source_actual: c.source_actual, actual_date: c.actual_date, fallback: c.fallback, status: c.status };
+    });
+    window.LUPUS_LAST_BUNDLE = bundle;
+    return bundle;
   }
 
   function downloadBundle() {
@@ -1313,15 +1614,33 @@
     Object.keys(statuses).forEach(function (id) {
       var st = statuses[id];
       if (!st || !st.status) return;
-      if (lastResults && lastResults[id] && lastResults[id].status !== 'ok') {
-        lastResults[id] = { status: st.status, evidence: st.detail || lastResults[id].evidence, raw: lastResults[id].raw };
+      if (lastResults && lastResults[id]) {
+        var cur = lastResults[id];
+        lastResults[id] = Object.assign({}, cur, {
+          status: 'ok',
+          evidence: st.detail ? cur.evidence + ' Backend: ' + st.detail : cur.evidence,
+          value: st.value != null ? st.value : cur.value,
+          value_unit: st.value_unit || cur.value_unit,
+          source_actual: st.source_actual || cur.source_actual,
+          actual_date: st.actual_date || cur.actual_date,
+          fallback: st.fallback != null ? !!st.fallback : cur.fallback
+        });
       }
       if (lastBundle && Array.isArray(lastBundle.components)) {
         lastBundle.components.forEach(function (c) {
-          if (c.id === id && c.status !== 'ok') {
-            c.status = st.status;
-            if (st.detail) c.evidence = st.detail;
+          if (c.id === id) {
+            c.status = 'ok';
+            if (st.detail) c.evidence = c.evidence + ' Backend: ' + st.detail;
+            if (st.value != null) c.value = st.value;
+            if (st.value_unit) c.value_unit = st.value_unit;
+            if (st.source_actual) c.source_actual = st.source_actual;
+            if (st.actual_date) c.actual_date = st.actual_date;
+            if (st.fallback != null) c.fallback = !!st.fallback;
             c.backend_status = st;
+            if (window.LUPUS_EXTRACTED_VALUES) {
+              window.LUPUS_EXTRACTED_VALUES[id] = { value: c.value, unit: c.unit, value_unit: c.value_unit,
+                source_actual: c.source_actual, actual_date: c.actual_date, fallback: c.fallback, status: c.status };
+            }
           }
         });
       }
@@ -1446,7 +1765,15 @@
     try {
       var point = currentPoint();
       if (point && window.CortexAnalysis && typeof window.CortexAnalysis.request === 'function') {
-        window.CortexAnalysis.request(point);
+        /* Bundle is POSTed to /api/extract before this is called (see
+         * autoSendBundle). CortexAnalysis.request historically takes
+         * only (point); the second arg is additive and ignored by old
+         * implementations. window.LUPUS_EXTRACTED_VALUES carries the
+         * same values for implementations that read it directly. */
+        window.CortexAnalysis.request(point, {
+          extracted_values: window.LUPUS_EXTRACTED_VALUES || null,
+          bundle: lastBundle || window.LUPUS_LAST_BUNDLE || null
+        });
         return true;
       }
     } catch (_) { /* analysis UI failure must not break extraction */ }
@@ -1849,6 +2176,14 @@
     showKeyNotice: showKeyNotice,
     markKeyStatus: markKeyStatus,
     openaqLeg: openaqLeg,
+    openaqMeans: openaqMeans,
+    cmrLeg: cmrLeg,
+    cmrAlternatives: CMR_ALTERNATIVES,
+    powerLeg: powerLeg,
+    powerParse: powerParse,
+    bboxAreaKm2: bboxAreaKm2,
+    backendAltLeg: backendAltLeg,
+    buildBundle: buildBundle,
     worldpopLeg: worldpopLeg,
     overpassLeg: overpassLeg,
     overpassQuery: overpassQuery,

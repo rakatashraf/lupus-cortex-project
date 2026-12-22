@@ -33,6 +33,24 @@ Inference honesty (disclosed in every report's data_quality notes):
   ending at the requested date). Predictions are median-conditioned
   estimates, never presented as if built on observed recent history.
 
+Values upgrade (fallback build):
+  Extraction now carries VALUES, not only evidence statuses. Missing
+  component values are filled server-side from no-key alternative
+  sources — NASA POWER daily point data (C08 TS proxy / C09 T2M /
+  C10 RH2M / C15 PRECTOTCORR, with walk-back to the most recent
+  available window when the requested range is empty or future),
+  Open-Meteo air quality (C01-C06 + C07 AOD), Open-Meteo soil moisture
+  (C17) and elevation (C29a), cached OpenStreetMap counts (C23-C27,
+  validated count->index formulas, C23 as a labelled ways/km² proxy),
+  a POWER-climatology SPI approximation (C20), and clearly labelled
+  static-reference values where no point source exists (incl. UNDRR
+  C30). Flood (C19) stays a CMR-evidence passthrough. The last
+  extraction is stored in memory + file keyed by rounded lat/lon +
+  date; analysis conditions RF lag/roll features and the LSTM sequence
+  on the extracted value when one matches (value_source
+  'extracted:<source>'), otherwise it stays median-conditioned and
+  says so. See ../README.md for the interface.
+
 Environment:
   LUPUS_V4_MODELS_DIR     - directory with rf_model_{cid}.joblib (default: ./models)
   LUPUS_V4_PREPROC_STATS  - global_preprocess_stats.json (default: ./global_preprocess_stats.json)
@@ -49,7 +67,9 @@ import gc
 import json
 import math
 import os
+import re
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -108,10 +128,13 @@ LAG_ROLL_FEATURES = ["value_lag1", "value_lag3", "value_lag7", "value_roll7", "v
 CANONICAL_META = {
     "C01": ("PM2.5", "µg/m³", "lower_is_better"),
     "C02": ("PM10", "µg/m³", "lower_is_better"),
-    "C03": ("NO₂", "ppb", "lower_is_better"),
-    "C04": ("O₃", "ppm", "lower_is_better"),
-    "C05": ("SO₂", "ppb", "lower_is_better"),
-    "C06": ("CO", "ppb", "lower_is_better"),
+    # Units match the fixed reference CSV, the frontend component list and
+    # the training medians (C03 ~19.6, C04 ~59.5, C05 ~11.0 µg/m³,
+    # C06 ~0.68 mg/m³) — the old ppb/ppm labels contradicted all three.
+    "C03": ("NO₂", "µg/m³", "lower_is_better"),
+    "C04": ("O₃", "µg/m³", "lower_is_better"),
+    "C05": ("SO₂", "µg/m³", "lower_is_better"),
+    "C06": ("CO", "mg/m³", "lower_is_better"),
     "C07": ("Aerosol Optical Depth", "unitless", "lower_is_better"),
     "C08": ("Land Surface Temperature", "°C", "context_dependent"),
     "C09": ("Air Temperature", "°C", "context_dependent"),
@@ -407,7 +430,8 @@ def _load_lstm_model(cid: str):
     return model
 
 
-def _predict_lstm(cid: str, date: str) -> tuple[float | None, str | None]:
+def _predict_lstm(cid: str, date: str,
+                  extracted_value: float | None = None) -> tuple[float | None, str | None]:
     """(value, error_note). Any failure -> (None, honest reason), never a guess.
 
     The 30-day input sequence is median-conditioned: value_fused, value_lag1
@@ -418,6 +442,11 @@ def _predict_lstm(cid: str, date: str) -> tuple[float | None, str | None]:
     fitted StandardScaler (the model outputs raw values — the scaler scales
     inputs only). A global TF import failure returns (None, None): it is
     reported once in the data_quality notes, not on every component.
+
+    When an extracted value is supplied (values upgrade), the sequence is
+    constant around that value instead (value_fused = value_lag1 =
+    value_roll7 = extracted value, clipped) — one extracted mean carries
+    no day-to-day shape, so none is invented.
     """
     if _TF_IMPORT_ERROR is not None:
         return None, None
@@ -453,9 +482,14 @@ def _predict_lstm(cid: str, date: str) -> tuple[float | None, str | None]:
             return min(max(v, clip["lo"]), clip["hi"])
         return v
 
-    fused = _clip(lag_med, "value_lag1")
-    lag = _clip(lag_med, "value_lag1")
-    roll = _clip(roll_med, "value_roll7")
+    if extracted_value is not None and math.isfinite(extracted_value):
+        fused = _clip(extracted_value, "value_lag1")
+        lag = _clip(extracted_value, "value_lag1")
+        roll = _clip(extracted_value, "value_roll7")
+    else:
+        fused = _clip(lag_med, "value_lag1")
+        lag = _clip(lag_med, "value_lag1")
+        roll = _clip(roll_med, "value_roll7")
     try:
         end = datetime.strptime(date, "%Y-%m-%d").date()
     except Exception:
@@ -561,7 +595,8 @@ def _lstm_validation_summary() -> tuple[list[str], list[str]]:
 
 # ---------- Features & prediction ----------
 
-def _features_for(lat: float, lon: float, date: str, entry: dict) -> np.ndarray:
+def _features_for(lat: float, lon: float, date: str, entry: dict,
+                  extracted_value: float | None = None) -> np.ndarray:
     """18-feature inference vector (exact training order).
 
     No live history exists at request time, so lag/roll features use the
@@ -569,22 +604,29 @@ def _features_for(lat: float, lon: float, date: str, entry: dict) -> np.ndarray:
     month come from the requested date; latitude/longitude from the request;
     reference/threshold features from the training medians. Lag/roll
     features are clipped to the training clips.
+
+    When an extracted value is supplied (values upgrade), every lag/roll
+    feature is that value (clipped) and the missing flags are 0 — the
+    prediction is then conditioned on the extracted observation for this
+    place/date instead of the training median.
     """
     medians = entry.get("medians", {})
     clips = entry.get("clips", {})
     dt = datetime.strptime(date, "%Y-%m-%d")
     doy = dt.timetuple().tm_yday
+    has_extracted = extracted_value is not None and math.isfinite(extracted_value)
+    lag_roll = (extracted_value if has_extracted else None)
     feats = {
-        "value_lag1": medians.get("value_lag1", 0),
-        "value_lag3": medians.get("value_lag3", 0),
-        "value_lag7": medians.get("value_lag7", 0),
-        "value_roll7": medians.get("value_roll7", 0),
-        "value_roll30": medians.get("value_roll30", 0),
-        "value_lag1_missing": 1,
-        "value_lag3_missing": 1,
-        "value_lag7_missing": 1,
-        "value_roll7_missing": 1,
-        "value_roll30_missing": 1,
+        "value_lag1": lag_roll if has_extracted else medians.get("value_lag1", 0),
+        "value_lag3": lag_roll if has_extracted else medians.get("value_lag3", 0),
+        "value_lag7": lag_roll if has_extracted else medians.get("value_lag7", 0),
+        "value_roll7": lag_roll if has_extracted else medians.get("value_roll7", 0),
+        "value_roll30": lag_roll if has_extracted else medians.get("value_roll30", 0),
+        "value_lag1_missing": 0 if has_extracted else 1,
+        "value_lag3_missing": 0 if has_extracted else 1,
+        "value_lag7_missing": 0 if has_extracted else 1,
+        "value_roll7_missing": 0 if has_extracted else 1,
+        "value_roll30_missing": 0 if has_extracted else 1,
         "doy_sin": math.sin(2 * math.pi * doy / 365.25),
         "doy_cos": math.cos(2 * math.pi * doy / 365.25),
         "month": dt.month,
@@ -635,7 +677,8 @@ def _load_model(cid: str):
         return model
 
 
-def _predict_rf(cid: str, lat: float, lon: float, date: str) -> tuple[float | None, str | None]:
+def _predict_rf(cid: str, lat: float, lon: float, date: str,
+                extracted_value: float | None = None) -> tuple[float | None, str | None]:
     """(value, error_note). Any failure -> (None, honest reason), never a guess."""
     try:
         stats = _load_stats()
@@ -645,7 +688,7 @@ def _predict_rf(cid: str, lat: float, lon: float, date: str) -> tuple[float | No
     if entry is None:
         return None, f"No preprocessing stats for {cid}"
     try:
-        X = _features_for(lat, lon, date, entry)
+        X = _features_for(lat, lon, date, entry, extracted_value=extracted_value)
     except Exception as e:
         return None, f"Feature construction failed for {cid}: {e}"
     try:
@@ -700,17 +743,33 @@ _UNAVAILABLE_NOTES = {
     "C13": "No trained RF model (ineligible — too few distinct dates); built-up percentage is derived from annual land-cover data.",
     "C21": "No trained RF model (ineligible — too few distinct dates); population density is static/annual data.",
     "C22": "No trained RF model (ineligible — too few distinct dates); vulnerable-age population is static/annual data.",
-    "C23": "No trained RF model; no live OSM feed in this service (the v3 service served these from OSM extracts).",
-    "C24": "No trained RF model; no live OSM feed in this service (the v3 service served these from OSM extracts).",
-    "C25": "No trained RF model; no live OSM feed in this service (the v3 service served these from OSM extracts).",
-    "C26": "No trained RF model (ineligible — too few distinct dates); green-space accessibility is derived from annual land-cover data.",
-    "C27": "No trained RF model; no live OSM feed in this service (the v3 service served these from OSM extracts).",
-    "C29a": "No trained RF model (ineligible — too few distinct dates); elevation is static terrain data.",
+    "C23": "No trained RF model; run extraction first — the backend derives this from cached OpenStreetMap counts.",
+    "C24": "No trained RF model; run extraction first — the backend derives this from cached OpenStreetMap counts.",
+    "C25": "No trained RF model; run extraction first — the backend derives this from cached OpenStreetMap counts.",
+    "C26": "No trained RF model; run extraction first — the backend derives this from cached OpenStreetMap green-space counts.",
+    "C27": "No trained RF model; run extraction first — the backend derives this from cached OpenStreetMap counts.",
+    "C29a": "No trained RF model; run extraction first — the backend fills elevation from the Open-Meteo DEM.",
 }
 
 
 def _component_result(cid: str, lat: float, lon: float, date: str,
-                      c15_value: float | None = None) -> dict:
+                      c15_value: float | None = None,
+                      extracted: dict | None = None,
+                      c13_value: float | None = None) -> dict:
+    """One component's served value + score.
+
+    Values upgrade: when `extracted` carries a value for this component
+    (from the stored extraction bundle matching lat/lon/date, or the
+    request's extracted_values), trained components condition their RF
+    lag/roll features and LSTM sequence on it (missing flags 0) and the
+    result is labelled value_source='extracted:<source>'; static /
+    non-trained components serve the extracted value directly for
+    scoring. Without an extracted value, trained components stay
+    median-conditioned (value_source='median-conditioned'). If the
+    models cannot produce a value but an extracted value exists, the
+    extracted value itself is served (availability 'derived',
+    model_used 'extracted-value') rather than reporting unavailable.
+    """
     name, unit, direction = CANONICAL_META[cid]
     ref = _load_ref().get(cid)
     availability, value, note = "unavailable", None, None
@@ -719,14 +778,19 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
     model_used = None
     ensemble_weights = None
     lstm_validation = None
+    ext_value = None
+    if isinstance(extracted, dict):
+        ext_value = _as_float(extracted.get("value"))
+    value_source = "median-conditioned" if cid in RF_COMPONENTS else "static/unavailable"
+    served_extracted = False
 
     if cid in RF_COMPONENTS:
         # Served value = frozen §13 ensemble (RF + LSTM). RF and LSTM values
         # are exposed alongside; if one model fails, the blend renormalizes
         # over the model that did produce a value; if the ensemble weights
         # are unavailable entirely, the RF value is served alone (disclosed).
-        rf_value, err = _predict_rf(cid, lat, lon, date)
-        lstm_value, lstm_err = _predict_lstm(cid, date)
+        rf_value, err = _predict_rf(cid, lat, lon, date, extracted_value=ext_value)
+        lstm_value, lstm_err = _predict_lstm(cid, date, extracted_value=ext_value)
         lstm_validation = _lstm_validation_for(cid)
         weights = _load_ensemble_weights()
         w = weights.get(cid)
@@ -743,12 +807,34 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
             if str(w["source"]).startswith("equal-weight"):
                 ensemble_note = ("Ensemble uses the documented 0.5/0.5 equal-weight default "
                                  "(no validation window for this component; NOT fitted on test).")
-        availability = "available" if value is not None else "unavailable"
-        validation = _validation_for(cid)
         notes = []
-        if err:
+        if ext_value is not None:
+            value_source = f"extracted:{extracted.get('source') or 'bundle'}"
+            notes.append(
+                f"Conditioned on extracted value {ext_value} {unit} from "
+                f"{extracted.get('source') or 'extraction bundle'}"
+                + (f" (actual {extracted.get('actual_date')})"
+                   if extracted.get("actual_date") else "")
+                + "; RF lag/roll features = extracted value, missing flags 0, "
+                  "LSTM sequence constant around it.")
+            if extracted.get("fallback"):
+                notes.append(f"Extraction fallback: {extracted['fallback']}.")
+        if value is None and ext_value is not None:
+            # Models unavailable (e.g. model files absent): serve the
+            # extracted observation itself, labelled — never unavailable
+            # while a real extracted value exists.
+            value = ext_value
+            served_extracted = True
+            availability = "derived"
+            model_used = "extracted-value"
+            notes.append("Model prediction unavailable; extracted value "
+                         "served directly for scoring.")
+        else:
+            availability = "available" if value is not None else "unavailable"
+        validation = _validation_for(cid)
+        if err and not served_extracted:
             notes.append(err)
-        if lstm_err:
+        if lstm_err and not served_extracted:
             notes.append(lstm_err)
         if validation and validation["below_persistence"]:
             vr, pr = validation["val_r2"], validation["persistence_r2"]
@@ -763,30 +849,73 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
         if lstm_validation and lstm_validation.get("val_r2") is None:
             notes.append("No LSTM validation metrics (no Aug–Sep 2025 validation window); "
                          "LSTM trained on the train split only.")
-        if ensemble_note:
+        if ensemble_note and not served_extracted:
             notes.append(ensemble_note)
         note = " ".join(notes) if notes else None
     elif cid == "C16":
-        # Derived only: 95th-percentile exceedance from the C15 ensemble prediction.
-        if c15_value is not None:
-            value = c15_value
+        # Derived only, from the C15 value (extracted when present, else
+        # the ensemble prediction). Index = min(1, precip_mm_day / 50):
+        # 50 mm/day is the reference band's high threshold, so the index
+        # reaches 1 only at extreme daily rainfall. (The old code served
+        # the raw mm value against 0.3/0.7 index thresholds.)
+        base = ext_value if ext_value is not None else c15_value
+        if base is not None:
+            value = round(min(1.0, max(0.0, base / 50.0)), 4)
             availability = "derived"
-            note = "Derived: 95th-percentile exceedance (from C15 ensemble prediction)"
+            value_source = ("extracted:" + str(extracted.get("source") or "bundle")
+                            if ext_value is not None else "derived:C15-prediction")
+            note = (f"Derived extreme-rainfall index min(1, C15/50) from "
+                    f"C15 = {base} mm/day.")
     elif cid == "C14":
-        note = "Derived from C13 (built-up percentage); C13 has no trained RF model, so C14 cannot be derived."
+        # Derived from C13 built-up percentage (extracted/static value
+        # when the values layer supplied one).
+        base = ext_value if ext_value is not None else c13_value
+        if base is not None:
+            frac = base / 100.0 if base > 1 else base
+            value = round(min(1.0, max(0.0, frac)), 4)
+            availability = "derived"
+            value_source = ("extracted:" + str(extracted.get("source") or "bundle")
+                            if ext_value is not None else "derived:C13")
+            note = f"Derived impervious fraction from C13 built-up = {base}%."
+        else:
+            note = "Derived from C13 (built-up percentage); no C13 value available."
+    elif ext_value is not None:
+        # Static / non-trained component with an extracted value (OSM,
+        # WorldPop, elevation, static reference, ...): serve it for
+        # scoring, labelled by how it was obtained.
+        value = ext_value
+        served_extracted = True
+        status = str(extracted.get("status") or "")
+        availability = ("measured" if status == "ok" else
+                        "proxy" if extracted.get("fallback") == "static-reference"
+                        else "derived")
+        value_source = f"extracted:{extracted.get('source') or 'bundle'}"
+        note = extracted.get("detail") or (
+            f"Extracted value from {extracted.get('source') or 'bundle'}"
+            + (f" (actual {extracted.get('actual_date')})"
+               if extracted.get("actual_date") else "") + ".")
+        if extracted.get("unit"):
+            unit = str(extracted["unit"])
     elif cid in STATIC_MEASURED:
         value, note = STATIC_MEASURED[cid]
         availability = "measured"  # Static measured-only, no predictive model
+        value_source = "static-measured"
     else:
         note = _UNAVAILABLE_NOTES.get(
             cid, "No trained RF model and no other validated source in this service.")
 
     score = _score(value, direction, ref)
+    if served_extracted and isinstance(extracted, dict) \
+            and _as_float(extracted.get("score")) is not None:
+        # Derivation-supplied score (e.g. C23 ways/km² proxy, whose raw
+        # density does not sit on the km/km² reference thresholds).
+        score = _as_float(extracted.get("score"))
     result = {
         "id": cid, "name": name, "value": value, "unit": unit,
         "score": round(score, 1) if score is not None else None,
         "label": score_label(score),
         "availability": availability,
+        "value_source": value_source,
         "reference": {"threshold_low": ref.get("threshold_low") if ref else None,
                       "threshold_high": ref.get("threshold_high") if ref else None,
                       "source": ref.get("source_organization") if ref else None,
@@ -794,6 +923,11 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
         "note": note,
         "model_version": MODEL_VERSION,
     }
+    if ext_value is not None:
+        result["extracted_value"] = ext_value
+        result["extracted_source"] = extracted.get("source")
+        result["actual_date"] = extracted.get("actual_date")
+        result["extraction_fallback"] = extracted.get("fallback")
     if validation is not None:
         result["validation"] = validation
     if cid in RF_COMPONENTS:
@@ -816,6 +950,7 @@ def _unavailable_component(cid: str, note: str) -> dict:
         "id": cid, "name": name, "value": None, "unit": unit,
         "score": None, "label": score_label(None),
         "availability": "unavailable",
+        "value_source": "unavailable",
         "reference": {"threshold_low": None, "threshold_high": None,
                       "source": None, "basis": None},
         "note": note,
@@ -824,35 +959,61 @@ def _unavailable_component(cid: str, note: str) -> dict:
 
 
 def _safe_component_result(cid: str, lat: float, lon: float, date: str,
-                           c15_value: float | None = None) -> dict:
+                           c15_value: float | None = None,
+                           extracted: dict | None = None,
+                           c13_value: float | None = None) -> dict:
     """One component failing (model file, stats, LSTM) must not sink
     the whole report: it is reported unavailable with the reason and
-    every other component still renders its median-conditioned score."""
+    every other component still renders its score."""
     try:
-        return _component_result(cid, lat, lon, date, c15_value=c15_value)
+        return _component_result(cid, lat, lon, date, c15_value=c15_value,
+                                 extracted=extracted, c13_value=c13_value)
     except Exception as e:  # noqa: BLE001 - resilience by design
         return _unavailable_component(
             cid, f"Component computation failed ({type(e).__name__}: {e}); "
                  "reported unavailable, never invented. Other components "
-                 "use the median-conditioned fallback.")
+                 "use the extracted/median-conditioned fallback.")
 
 
-def _data_quality_notes(n_avail: int, present: list[str]) -> list[str]:
+def _data_quality_notes(n_avail: int, present: list[str],
+                        extracted_cids: list[str] | None = None,
+                        extraction_match: dict | None = None) -> list[str]:
     """Honest disclosure notes for every report."""
     below, no_val = _validation_summary()
     lstm_below, lstm_no_val = _lstm_validation_summary()
     defaults, _fitted = _ensemble_summary()
-    notes = [
-        "Inference uses training medians for lag/roll features (no live recent "
-        "history at request time); missing flags = 1; reference/threshold "
-        "features from per-component training medians. Predictions are "
-        "median-conditioned estimates, not forecasts from observed recent history.",
+    extracted_cids = extracted_cids or []
+    median_cids = [c for c in RF_COMPONENTS if c not in extracted_cids]
+    notes = []
+    if extracted_cids:
+        notes.append(
+            f"Extracted values condition {len(extracted_cids)} component(s) "
+            f"({', '.join(extracted_cids)}): RF lag/roll features = extracted "
+            "value with missing flags 0, LSTM sequence constant around it, "
+            "static components scored on the extracted value. Each such "
+            "component is labelled value_source='extracted:<source>' with "
+            "its actual date and any fallback (walk-back window, cache, "
+            "static reference).")
+        if extraction_match:
+            notes.append(
+                "Extraction match: " + str(extraction_match.get("detail") or
+                                             extraction_match.get("kind") or ""))
+    if median_cids:
+        notes.append(
+            "Inference for " + ", ".join(median_cids) + " uses training "
+            "medians for lag/roll features (no extracted value for this "
+            "place/date); missing flags = 1; reference/threshold features "
+            "from per-component training medians. Those predictions are "
+            "median-conditioned estimates, not forecasts from observed "
+            "recent history.")
+    notes.append(
         "Served value per trained component: frozen §13 ensemble (RF + LSTM). "
-        "LSTM sequences are likewise median-conditioned (training medians for "
-        "value_fused/value_lag1/value_roll7; day-of-year from the 30 calendar "
-        "days ending at the requested date). RF and LSTM values are shown per "
-        "component.",
-    ]
+        "LSTM sequences are median-conditioned unless an extracted value "
+        "conditions them (see above); day-of-year comes from the 30 calendar "
+        "days ending at the requested date. RF and LSTM values are shown per "
+        "component. Where models are unavailable but an extracted value "
+        "exists, the extracted value is served directly (model_used="
+        "'extracted-value').")
     if defaults:
         notes.append(
             "Ensemble weights: 11 components use validation-fitted inverse-MAE "
@@ -908,12 +1069,13 @@ def _data_quality_notes(n_avail: int, present: list[str]) -> list[str]:
             f"{MODELS_DIR}; missing models are reported unavailable, never invented.")
     notes.append(
         "Coverage counts the 30 canonical components; C14/C16 are additional "
-        "derived-only entries (C16 derived from the C15 ensemble prediction; C14 "
-        "unavailable — no C13 model).")
+        "derived-only entries (C16 = min(1, C15/50) from the extracted or "
+        "predicted C15; C14 = C13 built-up fraction when a C13 value exists).")
     return notes
 
 
-def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
+def _build_report(lat: float, lon: float, name: str, date: str,
+                  extracted_values: dict | None = None) -> dict:
     _load_ref()
     _load_checkpoints()
     report = report_skeleton()
@@ -924,17 +1086,44 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
     report["time"] = {"analysis_utc": now, "analyzed_at": now,
                       "observation_period": "2015-01-01 to 2025-12-31"}
 
-    # C15 first: C16 derives from its prediction. Every component is
+    # Values upgrade: extracted values from the request win; otherwise
+    # the stored extraction matching rounded lat/lon + date (falling
+    # back to the latest extraction for this location, disclosed).
+    stored_values, extraction_match = _stored_values_for(lat, lon, date)
+    values = dict(stored_values or {})
+    request_values = _normalize_extracted_values(extracted_values)
+    values.update(request_values)
+    if request_values:
+        extraction_match = {
+            "kind": "request",
+            "detail": (f"{len(request_values)} extracted value(s) supplied "
+                       "in the analyze request"
+                       + (f"; {len(stored_values)} more from the stored "
+                          "extraction for this location/date."
+                          if stored_values else ".")),
+        }
+    extracted_cids = sorted(values)
+
+    # C15 first: C16 derives from its value. Every component is
     # guarded: partial failure renders unavailable rows + the scores
-    # that did compute (median-conditioned), never a hard error.
-    c15 = _safe_component_result("C15", lat, lon, date)
-    c15_value = c15["value"] if c15["availability"] == "available" else None
+    # that did compute, never a hard error.
+    c15 = _safe_component_result("C15", lat, lon, date,
+                                 extracted=values.get("C15"))
+    c15_extracted = _as_float((values.get("C15") or {}).get("value"))
+    c15_value = c15_extracted if c15_extracted is not None else (
+        c15["value"] if c15["availability"] in ("available", "derived") else None)
     comps = {}
     for cid in CANONICAL_COMPONENTS:
-        comps[cid] = c15 if cid == "C15" else _safe_component_result(cid, lat, lon, date)
+        comps[cid] = c15 if cid == "C15" else _safe_component_result(
+            cid, lat, lon, date, extracted=values.get(cid))
     # Derived-only extras (not canonical components).
-    comps["C14"] = _safe_component_result("C14", lat, lon, date)
-    comps["C16"] = _safe_component_result("C16", lat, lon, date, c15_value=c15_value)
+    c13_value = comps.get("C13", {}).get("value")
+    comps["C14"] = _safe_component_result(
+        "C14", lat, lon, date, extracted=values.get("C14"),
+        c13_value=c13_value)
+    comps["C16"] = _safe_component_result(
+        "C16", lat, lon, date, c15_value=c15_value,
+        extracted=values.get("C16"))
     report["components"] = comps
 
     n_avail = sum(1 for cid in CANONICAL_COMPONENTS
@@ -944,7 +1133,12 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
         "coverage_pct": round(100 * n_avail / len(CANONICAL_COMPONENTS), 1),
         "n_components_available": n_avail,
         "n_components_total": len(CANONICAL_COMPONENTS),
-        "notes": _data_quality_notes(n_avail, present),
+        "n_components_extracted": len(
+            [c for c in extracted_cids if c in CANONICAL_COMPONENTS]),
+        "extracted_components": extracted_cids,
+        "extraction_match": extraction_match,
+        "notes": _data_quality_notes(n_avail, present, extracted_cids,
+                                     extraction_match),
     }
 
     # Indices — DETAILED index-wise analysis (same as v3).
@@ -1100,9 +1294,13 @@ def _build_report(lat: float, lon: float, name: str, date: str) -> dict:
             "Ensemble test evidence (§14b, R² 0.978) covers the 11 components with "
             "validation data on the common test set; the 7 no-validation components "
             "use the 0.5/0.5 equal-weight default and have no ensemble test score.",
-            "LSTM sequences are median-conditioned (no live history); LSTM values "
-            "are estimates in the same regime as the RF median-feature inference.",
-            "Median-feature inference: predictions are conditioned on training medians, not on observed recent history.",
+            "LSTM sequences are median-conditioned unless an extracted value "
+            "conditions them (constant around that value; no day-to-day shape "
+            "is invented from a single extracted mean).",
+            "Components without an extracted value use median-feature "
+            "inference: predictions conditioned on training medians, not on "
+            "observed recent history. Extracted/static-reference values are "
+            "labelled per component (value_source, actual_date, fallback).",
         ],
     }
 
@@ -1194,7 +1392,9 @@ def _log_analysis(report: dict, lat: float, lon: float, name: str, date: str) ->
                   "lstm_value": c.get("lstm_value"),
                   "ensemble_value": c.get("ensemble_value"),
                   "model_used": c.get("model_used"),
-                  "availability": c.get("availability")}
+                  "availability": c.get("availability"),
+                  "value_source": c.get("value_source"),
+                  "extracted_value": c.get("extracted_value")}
             for cid, c in report.get("components", {}).items()
         },
     })
@@ -1207,6 +1407,12 @@ class AnalyzeRequest(BaseModel):
     lon: float
     name: str = "Selected location"
     date: str | None = None
+    # Values upgrade: optional per-component extracted values, either
+    # {cid: number} or {cid: {value, source, actual_date, fallback,
+    # unit, status, detail, score}}. When omitted, the stored
+    # extraction matching rounded lat/lon + date is used if present.
+    extracted_values: dict | None = None
+    extraction_id: str | None = None
 
     @field_validator("lat")
     @classmethod
@@ -1239,7 +1445,8 @@ def root():
         "ensemble_status": _ensemble_status,
         "endpoints": ["/health", "/predict", "/api/analyze", "/api/dashboard",
                       "/api/extract", "/api/scenario", "/api/verify-key",
-                      "/api/proxy/openaq", "/api/proxy/worldpop", "/api/overpass"],
+                      "/api/proxy/openaq", "/api/proxy/worldpop", "/api/overpass",
+                      "/api/proxy/power", "/api/proxy/airquality"],
         "docs": "/docs",
     }
 
@@ -1280,10 +1487,15 @@ def health():
 def predict(req: AnalyzeRequest):
     date = req.date or "2025-12-15"
     rf_out, lstm_out, ens_out = {}, {}, {}
+    stored_values, _match = _stored_values_for(req.lat, req.lon, date)
+    values = dict(stored_values or {})
+    values.update(_normalize_extracted_values(req.extracted_values))
     weights = _load_ensemble_weights()
     for cid in RF_COMPONENTS:
-        rf_value, _err = _predict_rf(cid, req.lat, req.lon, date)
-        lstm_value, _lerr = _predict_lstm(cid, date)
+        ext = _as_float((values.get(cid) or {}).get("value"))
+        rf_value, _err = _predict_rf(cid, req.lat, req.lon, date,
+                                     extracted_value=ext)
+        lstm_value, _lerr = _predict_lstm(cid, date, extracted_value=ext)
         rf_out[cid] = rf_value
         lstm_out[cid] = lstm_value
         w = weights.get(cid)
@@ -1299,6 +1511,10 @@ def predict(req: AnalyzeRequest):
             "ensemble_weights": {c: {"rf": w["rf"], "lstm": w["lstm"],
                                      "source": w["source"]}
                                  for c, w in weights.items()},
+            "value_sources": {
+                c: (f"extracted:{values[c].get('source') or 'bundle'}"
+                    if c in values else "median-conditioned")
+                for c in rf_out},
             "units": {c: CANONICAL_META[c][1] for c in rf_out}}
 
 
@@ -1306,7 +1522,8 @@ def predict(req: AnalyzeRequest):
 def analyze(req: AnalyzeRequest):
     date = req.date or "2025-12-15"
     try:
-        report = _build_report(req.lat, req.lon, req.name, date)
+        report = _build_report(req.lat, req.lon, req.name, date,
+                               extracted_values=req.extracted_values)
     except Exception as e:  # noqa: BLE001 - render honest degraded report
         report = _degraded_report(req.lat, req.lon, req.name, date, e)
     _log_analysis(report, req.lat, req.lon, req.name, date)
@@ -1647,6 +1864,9 @@ OVERPASS_CLAUSES = {
     "C23": ['way["highway"]'],
     "C24": ['nwr["public_transport"]', 'nwr["highway"="bus_stop"]'],
     "C25": ['nwr["amenity"="hospital"]'],
+    # C26 green-space features (same leisure classes as the validated
+    # 5 km grid extraction, extract_osm_grid_5km.py).
+    "C26": ['nwr["leisure"~"^(park|garden|nature_reserve|playground)$"]'],
     "C27": ['nwr["amenity"~"^(police|fire_station)$"]'],
 }
 
@@ -1732,8 +1952,10 @@ def _overpass_count(cid: str, bbox: list[float],
 
 @app.post("/api/overpass")
 def overpass_proxy(payload: dict):
-    """Current-OSM feature count for C23/C24/C25/C27 (whitelisted).
-    Upstream failure returns HTTP 200 status 'queued', not an error."""
+    """Current-OSM feature count for C23-C27 (whitelisted).
+    Upstream failure returns HTTP 200 status 'queued', not an error.
+    Counts are cached (file + memory, 7-day TTL); a fresh cached count
+    is served with fallback='osm-cache' instead of re-querying."""
     cid = str(payload.get("component_id") or payload.get("id") or "")
     if cid not in OVERPASS_CLAUSES:
         raise HTTPException(
@@ -1745,9 +1967,14 @@ def overpass_proxy(payload: dict):
             status_code=422,
             detail="bbox must be [minLng, minLat, maxLng, maxLat], "
                    "ordered, within range, at most 4x4 degrees")
-    result = _overpass_count(cid, bbox)
+    result = _osm_count_cached(cid, bbox)
     result["component_id"] = cid
     result["detail"] = _osm_detail(cid, result)
+    if result.get("count") is not None:
+        derived = _osm_derived_entry(cid, result["count"], bbox, result)
+        result["value"] = derived["value"]
+        result["unit"] = derived["unit"]
+        result["derived"] = derived
     return result
 
 
@@ -1762,9 +1989,925 @@ def _osm_detail(cid: str, result: dict) -> str:
         when += f" (OSM base {result['osm_base_timestamp']})"
     return (f"Current OpenStreetMap {when} via backend proxy "
             f"({result.get('endpoint')}): {result['count']} matching "
-            "features in the area. Feature count is extraction "
-            "evidence, not a validated component value; analysis uses "
-            "its median-conditioned/static fallback for this component.")
+            "features in the area"
+            + (" (served from the OSM count cache)" if result.get("fallback")
+               else "")
+            + ". Analysis derives the component value from this count "
+              "with the validated count->index formula (C23: labelled "
+              "highway-ways/km² proxy).")
+
+
+# ---------- Values layer: alternative sources, caches, extraction store ----------
+# Extraction carries VALUES. When the browser bundle has no numeric
+# value for a component (queued / needs-key / not-found / evidence
+# only), the backend fills it from a no-key alternative source and
+# labels exactly what happened:
+#   C08/C09/C10/C15  NASA POWER daily point (TS/T2M/RH2M/PRECTOTCORR)
+#   C01-C06, C07     Open-Meteo air quality (CAMS-based, no key)
+#   C17              Open-Meteo soil moisture (archive, then forecast)
+#   C29a             Open-Meteo elevation
+#   C23-C27          OpenStreetMap counts (cached, retry, derived index)
+#   C20              SPI approximation from POWER precipitation climatology
+#   C19              flood passthrough (CMR granule evidence, no value)
+#   everything else  labelled static-reference value (not measured),
+#                    incl. UNDRR C30a/C30b
+# Every filled entry is {value, unit, source, actual_date,
+# actual_start, actual_end, fallback, status, detail}. `fallback` is
+# None for a direct value, else a short machine-readable label
+# ('alternative-source', 'walk-back', 'osm-cache', 'osm-cache-stale',
+# 'static-reference', combinations joined with '+').
+
+CACHE_DIR = Path(os.environ.get("LUPUS_V4_CACHE_DIR") or LOG_DIR)
+_file_caches: dict[str, dict] = {}
+_cache_lock = threading.Lock()
+
+
+def _as_float(x) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _parse_date(s) -> datetime | None:
+    s = str(s or "").strip()
+    for fmt in ("%Y-%m-%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _today_dhaka() -> datetime:
+    # Asia/Dhaka is UTC+6 year-round (no DST).
+    return (datetime.now(timezone.utc) + timedelta(hours=6)).replace(tzinfo=None)
+
+
+def _http_get_json(url: str, timeout: float = 30.0):
+    """(http_code|None, parsed_json|None, error|None). Retries once on
+    network failure; HTTP errors are returned, not raised."""
+    import urllib.request
+    import urllib.error
+    last_err = None
+    for _attempt in range(2):
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/json",
+                          "User-Agent": "LupusCortex-model-service/4.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                return res.status, json.loads(
+                    res.read().decode("utf-8", "replace")), None
+        except urllib.error.HTTPError as e:
+            return e.code, None, f"HTTP {e.code}"
+        except Exception as e:  # noqa: BLE001 - retry, then report
+            last_err = f"{type(e).__name__}: {e}"
+    return None, None, last_err
+
+
+def _cache_load(name: str) -> dict:
+    with _cache_lock:
+        if name not in _file_caches:
+            data = {}
+            path = CACHE_DIR / f"{name}.json"
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text())
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = {}
+            _file_caches[name] = data
+        return _file_caches[name]
+
+
+def _cache_get(name: str, key: str, ttl_seconds: float):
+    entry = _cache_load(name).get(key)
+    if isinstance(entry, dict) and entry.get("stored_at") is not None:
+        age = time.time() - float(entry["stored_at"])
+        if age <= ttl_seconds:
+            return entry.get("data"), age
+    return None, None
+
+
+def _cache_get_stale(name: str, key: str):
+    entry = _cache_load(name).get(key)
+    if isinstance(entry, dict) and entry.get("data") is not None:
+        return entry["data"]
+    return None
+
+
+def _cache_put(name: str, key: str, data) -> None:
+    cache = _cache_load(name)
+    with _cache_lock:
+        cache[key] = {"stored_at": time.time(), "data": data}
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = CACHE_DIR / f"{name}.json.tmp"
+            tmp.write_text(json.dumps(cache))
+            tmp.replace(CACHE_DIR / f"{name}.json")
+        except Exception:
+            pass  # cache is an optimisation; never break a response
+
+
+# ----- NASA POWER daily point -----
+
+POWER_COMPONENT_PARAMS = {  # component -> (POWER parameter, unit, status)
+    "C08": ("TS", "°C", "derived"),        # earth skin temp = LST proxy
+    "C09": ("T2M", "°C", "ok"),
+    "C10": ("RH2M", "%", "ok"),
+    "C15": ("PRECTOTCORR", "mm/day", "ok"),
+}
+POWER_PARAM_COMPONENTS = {v[0]: k for k, v in POWER_COMPONENT_PARAMS.items()}
+_POWER_FILL = -999.0
+
+
+def _power_fetch(lat: float, lon: float, start: datetime, end: datetime,
+                 parameters: list[str]):
+    """One POWER daily-point call (cached). Returns (means, actual)
+    where actual[param] = {start, end, n, mean, min, max} over valid
+    (non-fill) days, or (None, error_str)."""
+    import urllib.parse
+    key = (f"{lat:.3f},{lon:.3f}|{start:%Y%m%d}|{end:%Y%m%d}|"
+           + ",".join(parameters))
+    # Historical windows are immutable; recent ones still update.
+    ttl = 30 * 86400 if end < _today_dhaka() - timedelta(days=30) else 6 * 3600
+    cached, _age = _cache_get("power_cache", key, ttl)
+    if cached is not None:
+        return cached, None
+    query = urllib.parse.urlencode({
+        "parameters": ",".join(parameters), "community": "RE",
+        "longitude": lon, "latitude": lat,
+        "start": start.strftime("%Y%m%d"), "end": end.strftime("%Y%m%d"),
+        "format": "JSON"})
+    code, data, err = _http_get_json(
+        "https://power.larc.nasa.gov/api/temporal/daily/point?" + query,
+        timeout=40)
+    if code != 200 or not isinstance(data, dict):
+        return None, err or f"HTTP {code}"
+    params = ((data.get("properties") or {}).get("parameter") or {})
+    actual = {}
+    for param in parameters:
+        series = params.get(param) or {}
+        valid = sorted(
+            (d, float(v)) for d, v in series.items()
+            if _as_float(v) is not None and float(v) > _POWER_FILL + 1)
+        if valid:
+            vals = [v for _d, v in valid]
+            actual[param] = {
+                "start": f"{valid[0][0][:4]}-{valid[0][0][4:6]}-{valid[0][0][6:]}",
+                "end": f"{valid[-1][0][:4]}-{valid[-1][0][4:6]}-{valid[-1][0][6:]}",
+                "n_days": len(vals),
+                "mean": round(sum(vals) / len(vals), 4),
+                "min": min(vals), "max": max(vals),
+            }
+    if actual:
+        _cache_put("power_cache", key, actual)
+    return actual, None
+
+
+def _power_daily(lat: float, lon: float, start_s, end_s,
+                 parameters: list[str] | None = None) -> dict:
+    """NASA POWER daily means with walk-back.
+
+    Returns {ok, status, source, requested:{start,end}, actual_start,
+    actual_end, fallback, means:{param:mean}, parameters:{param:{...}},
+    component_values:{cid:entry}, detail}. If the requested window is
+    future or contains no valid days, the window is shifted back
+    (length preserved, end capped at today) until valid data is found
+    — fallback='walk-back' and the ACTUAL dates are reported. A window
+    that is only partly valid (POWER lag) returns the valid part with
+    actual dates and no walk-back."""
+    parameters = [str(p).strip().upper() for p in (parameters or
+                  ["T2M", "RH2M", "PRECTOTCORR", "TS"]) if str(p).strip()]
+    parameters = [p for p in parameters if re.fullmatch(r"[A-Z0-9_]{2,20}", p)][:12]
+    if not parameters:
+        return {"ok": False, "status": "error", "error": "No valid POWER parameters.",
+                "transient": False}
+    today = _today_dhaka().replace(hour=0, minute=0, second=0, microsecond=0)
+    end = _parse_date(end_s) or today
+    start = _parse_date(start_s) or (end - timedelta(days=30))
+    if start > end:
+        start, end = end, start
+    requested = {"start": start.strftime("%Y-%m-%d"),
+                 "end": end.strftime("%Y-%m-%d")}
+    length = max(1, (end - start).days + 1)
+    # First attempt: requested window capped at today.
+    attempts = []
+    cur_end = min(end, today)
+    cur_start = start if start <= today else today - timedelta(days=length - 1)
+    if cur_start > cur_end:
+        cur_start = cur_end - timedelta(days=length - 1)
+    actual, last_err = None, None
+    for step in range(13):  # walk back up to ~a year of windows
+        attempts.append((cur_start.strftime("%Y-%m-%d"),
+                         cur_end.strftime("%Y-%m-%d")))
+        actual, last_err = _power_fetch(lat, lon, cur_start, cur_end, parameters)
+        if actual:
+            break
+        shift = max(7, length)
+        cur_end = cur_end - timedelta(days=shift)
+        cur_start = cur_start - timedelta(days=shift)
+        if cur_end < today - timedelta(days=730):
+            break
+    if not actual:
+        return {"ok": False, "status": "error", "transient": True,
+                "source": "NASA POWER",
+                "error": (f"NASA POWER returned no valid daily data for "
+                          f"{requested['start']}..{requested['end']} or any "
+                          f"walk-back window ({last_err or 'empty'})."),
+                "requested": requested, "attempts": attempts}
+    walked = attempts[0] != (requested["start"], requested["end"]) \
+        or len(attempts) > 1
+    # Partial validity (lag) is not a walk-back; a shifted window is.
+    fallback = "walk-back" if len(attempts) > 1 or start > today else None
+    actual_start = min(a["start"] for a in actual.values())
+    actual_end = max(a["end"] for a in actual.values())
+    component_values = {}
+    for param, info in actual.items():
+        cid = POWER_PARAM_COMPONENTS.get(param)
+        if cid:
+            _p, unit, status = POWER_COMPONENT_PARAMS[cid]
+            component_values[cid] = {
+                "value": info["mean"], "unit": unit,
+                "source": f"NASA POWER {param}",
+                "actual_date": f"{info['start']}..{info['end']}",
+                "actual_start": info["start"], "actual_end": info["end"],
+                "fallback": fallback, "status": status,
+                "detail": (f"NASA POWER daily {param} mean over "
+                           f"{info['n_days']} valid day(s) "
+                           f"{info['start']}..{info['end']}"
+                           + (" (walk-back: requested "
+                              f"{requested['start']}..{requested['end']} had "
+                              "no valid data)" if fallback else "")
+                           + ("; earth skin temperature used as the LST "
+                              "proxy" if cid == "C08" else "") + "."),
+            }
+    return {
+        "ok": True, "status": "ok", "source": "NASA POWER",
+        "lat": lat, "lon": lon, "requested": requested,
+        "actual_start": actual_start, "actual_end": actual_end,
+        "actual_date": f"{actual_start}..{actual_end}",
+        "fallback": fallback, "attempts": attempts,
+        "means": {p: a["mean"] for p, a in actual.items()},
+        "parameters": actual, "component_values": component_values,
+        "detail": (f"NASA POWER daily point means; requested "
+                   f"{requested['start']}..{requested['end']}, actual valid "
+                   f"{actual_start}..{actual_end}"
+                   + (" (walk-back to most recent available window)"
+                      if fallback else "") + "."),
+    }
+
+
+@app.post("/api/proxy/power")
+def proxy_power(payload: dict):
+    """NASA POWER daily point proxy (no key needed).
+
+    Body {lat, lon|lng, start, end, parameters?}. Dates YYYY-MM-DD.
+    Returns per-parameter means + actual valid dates; an empty/future
+    range walks back to the most recent available window."""
+    try:
+        lat = float(payload.get("lat"))
+        lon = float(payload.get("lon", payload.get("lng")))
+    except (TypeError, ValueError):
+        return _proxy_error("error", "lat/lon are required numbers.", False)
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return _proxy_error("error", "lat/lon out of range.", False)
+    params = payload.get("parameters")
+    if isinstance(params, str):
+        params = params.split(",")
+    return _power_daily(lat, lon, payload.get("start"), payload.get("end"),
+                        params if isinstance(params, list) else None)
+
+
+# ----- Open-Meteo air quality / soil / elevation (no key) -----
+
+OM_AQ_COMPONENT_VARS = {  # component -> Open-Meteo hourly variable
+    "C01": "pm2_5", "C02": "pm10", "C03": "nitrogen_dioxide",
+    "C04": "ozone", "C05": "sulphur_dioxide", "C06": "carbon_monoxide",
+    "C07": "aerosol_optical_depth",
+}
+
+
+def _om_hourly_means(url: str, variables: list[str], cache_key: str,
+                     ttl: float, cutoff: datetime | None):
+    """Fetch an Open-Meteo hourly payload; return per-variable
+    {mean, n_hours, start, end, latest, latest_time} over valid hours
+    at or before cutoff, or (None, error)."""
+    cached, _age = _cache_get("openmeteo_cache", cache_key, ttl)
+    if cached is not None:
+        return cached, None
+    code, data, err = _http_get_json(url, timeout=40)
+    if code != 200 or not isinstance(data, dict) or "hourly" not in data:
+        return None, err or f"HTTP {code}"
+    hourly = data.get("hourly") or {}
+    times = hourly.get("time") or []
+    out = {}
+    for var in variables:
+        series = hourly.get(var) or []
+        valid = []
+        for t, v in zip(times, series):
+            fv = _as_float(v)
+            if fv is None:
+                continue
+            if cutoff is not None:
+                try:
+                    when = datetime.strptime(str(t)[:16], "%Y-%m-%dT%H:%M")
+                except ValueError:
+                    continue
+                if when > cutoff:
+                    continue
+            valid.append((str(t), fv))
+        if valid:
+            vals = [v for _t, v in valid]
+            out[var] = {
+                "mean": round(sum(vals) / len(vals), 4),
+                "n_hours": len(vals),
+                "start": valid[0][0][:10], "end": valid[-1][0][:10],
+                "latest": valid[-1][1], "latest_time": valid[-1][0],
+            }
+    if out:
+        _cache_put("openmeteo_cache", cache_key, out)
+    return out, None
+
+
+def _openmeteo_airquality(lat: float, lon: float, start_s=None,
+                          end_s=None) -> dict:
+    """Open-Meteo air-quality means for C01-C07 at a point.
+
+    With start/end: mean over that range (capped to the last 92 days
+    of the range). Without: mean over the last 7 days up to now.
+    An empty/future range walks back in 30-day steps. C06 is
+    converted µg/m³ -> mg/m³ to match the component unit."""
+    import urllib.parse
+    variables = list(OM_AQ_COMPONENT_VARS.values())
+    today = _today_dhaka().replace(hour=0, minute=0, second=0, microsecond=0)
+    end = _parse_date(end_s)
+    start = _parse_date(start_s)
+    requested = None
+    if start is not None or end is not None:
+        end = end or today
+        start = start or (end - timedelta(days=30))
+        if start > end:
+            start, end = end, start
+        requested = {"start": start.strftime("%Y-%m-%d"),
+                     "end": end.strftime("%Y-%m-%d")}
+        if (end - start).days > 91:
+            start = end - timedelta(days=91)
+    means, fallback, attempts = None, None, []
+    if requested is None:
+        query = urllib.parse.urlencode({
+            "latitude": lat, "longitude": lon,
+            "hourly": ",".join(variables), "past_days": 7,
+            "forecast_days": 1, "timezone": "Asia/Dhaka"})
+        means, err = _om_hourly_means(
+            "https://air-quality-api.open-meteo.com/v1/air-quality?" + query,
+            variables, f"aq|{lat:.3f},{lon:.3f}|last7d", 3600,
+            _today_dhaka())
+        attempts.append("last-7-days")
+    else:
+        length = max(1, (end - start).days + 1)
+        cur_start, cur_end = start, end
+        err = None
+        for step in range(7):
+            attempts.append((cur_start.strftime("%Y-%m-%d"),
+                             cur_end.strftime("%Y-%m-%d")))
+            query = urllib.parse.urlencode({
+                "latitude": lat, "longitude": lon,
+                "hourly": ",".join(variables),
+                "start_date": cur_start.strftime("%Y-%m-%d"),
+                "end_date": cur_end.strftime("%Y-%m-%d"),
+                "timezone": "Asia/Dhaka"})
+            ttl = 30 * 86400 if cur_end < today - timedelta(days=30) else 3600
+            means, err = _om_hourly_means(
+                "https://air-quality-api.open-meteo.com/v1/air-quality?" + query,
+                variables,
+                f"aq|{lat:.3f},{lon:.3f}|{cur_start:%Y%m%d}|{cur_end:%Y%m%d}",
+                ttl, _today_dhaka() if cur_end >= today else None)
+            if means:
+                if step > 0 or cur_start > today:
+                    fallback = "walk-back"
+                break
+            cur_end = cur_end - timedelta(days=max(30, length))
+            cur_start = cur_start - timedelta(days=max(30, length))
+    if not means:
+        return {"ok": False, "status": "error", "transient": True,
+                "source": "Open-Meteo air quality",
+                "error": f"Open-Meteo air quality returned no valid hours ({err}).",
+                "requested": requested, "attempts": attempts}
+    component_values = {}
+    for cid, var in OM_AQ_COMPONENT_VARS.items():
+        info = means.get(var)
+        if not info:
+            continue
+        value, unit = info["mean"], CANONICAL_META[cid][1]
+        if cid == "C06":
+            value = round(value / 1000.0, 4)  # µg/m³ -> mg/m³
+        component_values[cid] = {
+            "value": value, "unit": unit,
+            "source": f"Open-Meteo air quality ({var})",
+            "actual_date": f"{info['start']}..{info['end']}",
+            "actual_start": info["start"], "actual_end": info["end"],
+            "fallback": fallback, "status": "ok",
+            "detail": (f"Open-Meteo (CAMS) hourly {var} mean over "
+                       f"{info['n_hours']} valid hour(s) "
+                       f"{info['start']}..{info['end']}"
+                       + (" (walk-back to most recent available window)"
+                          if fallback else "")
+                       + ("; converted µg/m³ to mg/m³" if cid == "C06"
+                          else "") + "."),
+        }
+    actual_start = min(v["actual_start"] for v in component_values.values())
+    actual_end = max(v["actual_end"] for v in component_values.values())
+    return {
+        "ok": True, "status": "ok", "source": "Open-Meteo air quality",
+        "lat": lat, "lon": lon, "requested": requested,
+        "actual_start": actual_start, "actual_end": actual_end,
+        "actual_date": f"{actual_start}..{actual_end}",
+        "fallback": fallback, "attempts": attempts,
+        "means": {var: means[var]["mean"] for var in means},
+        "component_values": component_values,
+        "detail": ("Open-Meteo air-quality hourly means at the point; "
+                   f"actual {actual_start}..{actual_end}"
+                   + (" (walk-back)" if fallback else "") + "."),
+    }
+
+
+@app.post("/api/proxy/airquality")
+def proxy_airquality(payload: dict):
+    """Open-Meteo air-quality proxy (no key). Body {lat, lon|lng,
+    start?, end?}. Returns C01-C07 component values (means + actual
+    dates); empty/future ranges walk back."""
+    try:
+        lat = float(payload.get("lat"))
+        lon = float(payload.get("lon", payload.get("lng")))
+    except (TypeError, ValueError):
+        return _proxy_error("error", "lat/lon are required numbers.", False)
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return _proxy_error("error", "lat/lon out of range.", False)
+    return _openmeteo_airquality(lat, lon, payload.get("start"),
+                                 payload.get("end"))
+
+
+def _openmeteo_soil(lat: float, lon: float, start_s, end_s) -> dict | None:
+    """C17 soil moisture entry: archive API for the requested range,
+    else the forecast API's recent past days (labelled walk-back)."""
+    import urllib.parse
+    var = "soil_moisture_0_to_7cm"
+    today = _today_dhaka().replace(hour=0, minute=0, second=0, microsecond=0)
+    end = _parse_date(end_s) or today
+    start = _parse_date(start_s) or (end - timedelta(days=30))
+    if (end - start).days > 91:
+        start = end - timedelta(days=91)
+    query = urllib.parse.urlencode({
+        "latitude": lat, "longitude": lon, "hourly": var,
+        "start_date": start.strftime("%Y-%m-%d"),
+        "end_date": min(end, today).strftime("%Y-%m-%d"),
+        "timezone": "Asia/Dhaka"})
+    means, _err = _om_hourly_means(
+        "https://archive-api.open-meteo.com/v1/archive?" + query, [var],
+        f"soil|{lat:.3f},{lon:.3f}|{start:%Y%m%d}|{end:%Y%m%d}",
+        30 * 86400 if end < today - timedelta(days=30) else 6 * 3600,
+        _today_dhaka())
+    fallback = None
+    if not means or var not in means:
+        query = urllib.parse.urlencode({
+            "latitude": lat, "longitude": lon, "hourly": var,
+            "past_days": 7, "forecast_days": 1, "timezone": "Asia/Dhaka"})
+        means, _err = _om_hourly_means(
+            "https://api.open-meteo.com/v1/forecast?" + query, [var],
+            f"soil|{lat:.3f},{lon:.3f}|last7d", 3600, _today_dhaka())
+        fallback = "walk-back"
+    if not means or var not in means:
+        return None
+    info = means[var]
+    return {
+        "value": info["mean"], "unit": "m³/m³",
+        "source": "Open-Meteo soil moisture (0-7 cm)",
+        "actual_date": f"{info['start']}..{info['end']}",
+        "actual_start": info["start"], "actual_end": info["end"],
+        "fallback": fallback, "status": "ok",
+        "detail": (f"Open-Meteo hourly soil_moisture_0_to_7cm mean over "
+                   f"{info['n_hours']} valid hour(s) "
+                   f"{info['start']}..{info['end']}"
+                   + (" (archive had no data for the requested range; "
+                      "most recent 7 days used)" if fallback else "") + "."),
+    }
+
+
+def _openmeteo_elevation(lat: float, lon: float) -> dict | None:
+    """C29a elevation entry from the Open-Meteo elevation API."""
+    key = f"elev|{lat:.3f},{lon:.3f}"
+    cached, _age = _cache_get("openmeteo_cache", key, 90 * 86400)
+    if cached is not None:
+        return cached
+    code, data, _err = _http_get_json(
+        f"https://api.open-meteo.com/v1/elevation?latitude={lat}&longitude={lon}",
+        timeout=20)
+    if code != 200 or not isinstance(data, dict):
+        return None
+    elevations = data.get("elevation") or []
+    value = _as_float(elevations[0]) if elevations else None
+    if value is None:
+        return None
+    entry = {
+        "value": value, "unit": "m", "source": "Open-Meteo elevation (DEM)",
+        "actual_date": "static", "actual_start": None, "actual_end": None,
+        "fallback": None, "status": "ok",
+        "detail": "Open-Meteo elevation API (Copernicus DEM) at the point.",
+    }
+    _cache_put("openmeteo_cache", key, entry)
+    return entry
+
+
+# ----- OSM derived values + count cache -----
+
+# Validated 5 km-grid formulas (extract_osm_grid_5km.py): index =
+# min(100, count_per_22.9km²_cell * factor). Counts here come from the
+# extraction bbox, so they are first normalised to a 22.9 km² cell.
+_OSM_CELL_KM2 = 22.9
+_OSM_INDEX_FACTOR = {"C24": 10, "C25": 20, "C26": 20, "C27": 10}
+
+
+def _bbox_area_km2(bbox: list[float]) -> float:
+    min_lng, min_lat, max_lng, max_lat = bbox
+    mid_lat = math.radians((min_lat + max_lat) / 2)
+    return max(0.01, (max_lat - min_lat) * 111.32
+               * (max_lng - min_lng) * 111.32 * math.cos(mid_lat))
+
+
+def _osm_derived_entry(cid: str, count: int, bbox: list[float],
+                       result: dict | None = None) -> dict:
+    """Component value entry derived from an OSM feature count."""
+    result = result or {}
+    area = _bbox_area_km2(bbox)
+    when = str(result.get("osm_base_timestamp") or
+               result.get("extracted_at") or "")[:10] or "current"
+    base = {
+        "source": "OpenStreetMap (Overpass count)",
+        "actual_date": when, "actual_start": when, "actual_end": when,
+        "fallback": result.get("fallback"), "status": "derived",
+        "count": count, "bbox_area_km2": round(area, 2),
+    }
+    if cid == "C23":
+        density = count / area
+        # Log-scaled proxy score: 1 way/km² -> 25, 100 ways/km² -> 90.
+        score = max(10.0, min(95.0, 25 + 65 * math.log10(max(density, 0.01)) / 2))
+        return {**base, "value": round(density, 3),
+                "unit": "highway ways/km² (proxy for km/km²)",
+                "score": round(score, 1),
+                "detail": (f"{count} highway ways in {area:.1f} km² = "
+                           f"{density:.2f} ways/km² (OSM base {when}). "
+                           "Count-based proxy for road density km/km² "
+                           "(way lengths are not fetched); score is "
+                           "log-scaled 1 way/km²=25 to 100 ways/km²=90.")}
+    factor = _OSM_INDEX_FACTOR[cid]
+    per_cell = count * _OSM_CELL_KM2 / area
+    value = round(min(100.0, per_cell * factor), 1)
+    return {**base, "value": value, "unit": "index_0_100",
+            "detail": (f"{count} matching OSM features in {area:.1f} km² "
+                       f"(OSM base {when}); normalised to a 22.9 km² cell "
+                       f"({per_cell:.2f}) and indexed with the validated "
+                       f"formula min(100, count x {factor}) = {value}.")}
+
+
+def _osm_count_cached(cid: str, bbox: list[float],
+                      timeout_each: float = 25.0) -> dict:
+    """Overpass count with file+memory cache (7-day TTL). A fresh
+    cached count is served without querying (fallback='osm-cache');
+    on upstream failure a stale cached count is served labelled
+    'osm-cache-stale' rather than queueing."""
+    key = cid + "|" + ",".join(f"{v:.4f}" for v in bbox)
+    cached, age = _cache_get("osm_cache", key, 7 * 86400)
+    if cached is not None and cached.get("count") is not None:
+        out = dict(cached)
+        out["fallback"] = "osm-cache"
+        out["cache_age_hours"] = round(age / 3600, 1)
+        return out
+    result = _overpass_count(cid, bbox, timeout_each=timeout_each)
+    if result.get("count") is not None:
+        _cache_put("osm_cache", key, result)
+        return result
+    stale = _cache_get_stale("osm_cache", key)
+    if stale is not None and stale.get("count") is not None:
+        out = dict(stale)
+        out["fallback"] = "osm-cache-stale"
+        out["attempts"] = result.get("attempts")
+        return out
+    return result
+
+
+# ----- Static-reference fallback + SPI approximation -----
+
+# fixed_reference_30.csv reference_value column, for when the CSV is
+# not readable at runtime. Used ONLY as a labelled static reference.
+_STATIC_REFERENCE_VALUES = {
+    "C01": 15, "C02": 45, "C03": 25, "C04": 100, "C05": 40, "C06": 4,
+    "C07": 0.2, "C08": 30, "C09": 28, "C10": 60, "C11": 0.5, "C12": 30,
+    "C13": 40, "C15": 5, "C17": 0.25, "C18": 0.1, "C19": 0, "C20": 0,
+    "C21": 5000, "C22": 15, "C23": 5, "C24": 60, "C25": 60, "C26": 60,
+    "C27": 50, "C28": 2.0, "C29a": 10, "C29b": 2, "C30a": 0.3, "C30b": 50,
+}
+
+
+def _static_reference_entry(cid: str, reason: str) -> dict:
+    """Labelled static-reference value (NOT a measurement). UNDRR C30
+    and the other no-point-source components land here."""
+    if cid in STATIC_MEASURED:
+        value, note = STATIC_MEASURED[cid]
+        return {"value": value, "unit": CANONICAL_META[cid][1],
+                "source": "static measured (national/study-area)",
+                "actual_date": "static", "actual_start": None,
+                "actual_end": None, "fallback": "static-reference",
+                "status": "derived",
+                "detail": f"{note}. {reason}"}
+    ref = _load_ref().get(cid) or {}
+    value = _as_float(ref.get("reference_value"))
+    if value is None:
+        value = _STATIC_REFERENCE_VALUES.get(cid)
+    org = ref.get("source_organization") or "fixed reference"
+    if cid in ("C30a", "C30b"):
+        source = f"UNDRR static reference ({org})"
+    else:
+        source = f"static reference ({org})"
+    return {"value": value, "unit": CANONICAL_META[cid][1],
+            "source": source, "actual_date": "static",
+            "actual_start": None, "actual_end": None,
+            "fallback": "static-reference", "status": "derived",
+            "detail": (f"Static reference value {value} "
+                       f"{CANONICAL_META[cid][1]} from the fixed reference "
+                       f"table ({org}) — labelled reference, NOT a "
+                       f"measurement for this place/date. {reason}")}
+
+
+def _spi_entry(lat: float, lon: float, precip_mean: float | None,
+               actual_end: str | None) -> dict | None:
+    """C20 drought SPI approximation: z-score of the window's mean
+    daily precipitation against the same calendar month's 2015-2025
+    POWER climatology at this point. Labelled approximation — the
+    validated SPI is derived from IMERG with a fitted distribution."""
+    if precip_mean is None:
+        return None
+    month = 12
+    parsed = _parse_date(actual_end)
+    if parsed is not None:
+        month = parsed.month
+    series = _power_precip_series(lat, lon)
+    if not series:
+        return None
+    monthly: dict[tuple[int, int], list[float]] = {}
+    for day, val in series.items():
+        monthly.setdefault((int(day[:4]), int(day[4:6])), []).append(val)
+    same_month = [sum(v) / len(v) for (y, m), v in monthly.items()
+                  if m == month and len(v) >= 28]
+    if len(same_month) < 5:
+        return None
+    mean = sum(same_month) / len(same_month)
+    var = sum((x - mean) ** 2 for x in same_month) / len(same_month)
+    std = math.sqrt(var)
+    if std <= 0:
+        return None
+    z = max(-3.0, min(3.0, (precip_mean - mean) / std))
+    return {"value": round(z, 3), "unit": "std_dev",
+            "source": "NASA POWER precipitation climatology (SPI approx)",
+            "actual_date": actual_end, "actual_start": None,
+            "actual_end": actual_end, "fallback": "derived-approx",
+            "status": "derived",
+            "detail": (f"SPI approximation: window mean precipitation "
+                       f"{precip_mean} mm/day vs {month:02d} climatology "
+                       f"{mean:.3f}±{std:.3f} mm/day (POWER 2015-2025, "
+                       f"{len(same_month)} years) = z {z:.2f}. "
+                       "Approximation, not the fitted-distribution SPI.")}
+
+
+def _power_precip_series(lat: float, lon: float) -> dict | None:
+    """Daily PRECTOTCORR 2015-2025 at a point (cached 30 days)."""
+    import urllib.parse
+    key = f"precip-series|{lat:.3f},{lon:.3f}"
+    cached, _age = _cache_get("power_cache", key, 30 * 86400)
+    if cached is not None:
+        return cached
+    query = urllib.parse.urlencode({
+        "parameters": "PRECTOTCORR", "community": "RE",
+        "longitude": lon, "latitude": lat, "start": "20150101",
+        "end": "20251231", "format": "JSON"})
+    code, data, _err = _http_get_json(
+        "https://power.larc.nasa.gov/api/temporal/daily/point?" + query,
+        timeout=60)
+    if code != 200 or not isinstance(data, dict):
+        return None
+    series = (((data.get("properties") or {}).get("parameter") or {})
+              .get("PRECTOTCORR") or {})
+    valid = {d: float(v) for d, v in series.items()
+             if _as_float(v) is not None and float(v) > _POWER_FILL + 1}
+    if valid:
+        _cache_put("power_cache", key, valid)
+    return valid or None
+
+
+# ----- Bundle value parsing + extraction store -----
+
+# OpenAQ unit conversions into component units (µg/m³; C06 mg/m³).
+_AQ_PPB_TO_UG = {"C03": 1.88, "C04": 1.96, "C05": 2.62}  # NO2/O3/SO2 @25°C
+
+
+def _convert_aq_value(cid: str, value: float, unit: str | None) -> float:
+    unit = str(unit or "").lower()
+    if cid == "C06":  # target mg/m³
+        if "µg" in unit or "ug" in unit:
+            return value / 1000.0
+        if unit == "ppb":
+            return value * 0.001145
+        if unit == "ppm":
+            return value * 1.145
+        return value
+    if unit == "ppb" and cid in _AQ_PPB_TO_UG:
+        return value * _AQ_PPB_TO_UG[cid]
+    if unit == "ppm" and cid in _AQ_PPB_TO_UG:
+        return value * _AQ_PPB_TO_UG[cid] * 1000
+    return value
+
+
+def _entry_from_raw(cid: str, entry: dict, bbox) -> dict | None:
+    """Numeric value entry from one bundle component entry, accepting:
+    entry.value/mean, entry.count (OSM), entry.raw as a measurement
+    list (OpenAQ) or a dict with value/mean/count."""
+    source = entry.get("source_actual") or entry.get("source") or "extraction bundle"
+    # Frontend bundle schema 1.1: value is a component value only when
+    # value_unit equals the component unit. Granule/dataset counts and
+    # OSM features/km2 density are labelled metadata, never a value.
+    _vu = str(entry.get("value_unit") or "")
+    _metadata_value = _vu in ("granules", "datasets", "features/km²",
+                              "features/km2")
+    for field in (() if _metadata_value else ("value", "mean", "extracted_value")):
+        v = _as_float(entry.get(field))
+        if v is not None:
+            return {"value": v, "unit": entry.get("unit") or CANONICAL_META[cid][1],
+                    "source": source,
+                    "actual_date": entry.get("actual_date") or entry.get("date"),
+                    "actual_start": entry.get("actual_start"),
+                    "actual_end": entry.get("actual_end"),
+                    "fallback": entry.get("fallback"), "status": "ok",
+                    "detail": entry.get("evidence") or f"Bundle value from {source}."}
+    raw = entry.get("raw")
+    if isinstance(raw, list) and raw:
+        vals, dates = [], []
+        for m in raw:
+            if not isinstance(m, dict):
+                continue
+            v = _as_float(m.get("value"))
+            if v is None:
+                continue
+            vals.append(_convert_aq_value(cid, v, m.get("unit")))
+            when = m.get("datetime") or m.get("date")
+            if when:
+                dates.append(str(when)[:10])
+        if vals:
+            return {"value": round(sum(vals) / len(vals), 4),
+                    "unit": CANONICAL_META[cid][1],
+                    "source": source if "OpenAQ" in str(source) else "OpenAQ (bundle)",
+                    "actual_date": max(dates) if dates else None,
+                    "actual_start": min(dates) if dates else None,
+                    "actual_end": max(dates) if dates else None,
+                    "fallback": None, "status": "ok",
+                    "detail": (f"Mean of {len(vals)} bundle measurement(s) "
+                               f"from {source}, converted to "
+                               f"{CANONICAL_META[cid][1]}.")}
+    count = _as_float(entry.get("count"))
+    if count is None and isinstance(raw, dict):
+        count = _as_float(raw.get("count"))
+        if count is None:
+            for field in ("value", "mean"):
+                v = _as_float(raw.get(field))
+                if v is not None:
+                    return {"value": v,
+                            "unit": raw.get("unit") or CANONICAL_META[cid][1],
+                            "source": source,
+                            "actual_date": raw.get("actual_date"),
+                            "actual_start": raw.get("actual_start"),
+                            "actual_end": raw.get("actual_end"),
+                            "fallback": raw.get("fallback"), "status": "ok",
+                            "detail": entry.get("evidence") or "Bundle raw value."}
+    if count is not None and cid in OVERPASS_CLAUSES and bbox:
+        derived = _osm_derived_entry(cid, int(count), bbox,
+                                     {"osm_base_timestamp":
+                                      (raw or {}).get("osm_base_timestamp")
+                                      if isinstance(raw, dict) else None})
+        derived["source"] = "OpenStreetMap (bundle count)"
+        return derived
+    return None
+
+
+def _normalize_extracted_values(raw) -> dict:
+    """{cid: number|entry-dict} -> {cid: value-entry} (canonical +
+    C14/C16 only, numeric values only)."""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for cid, item in raw.items():
+        cid = str(cid)
+        if cid not in CANONICAL_META:
+            continue
+        if isinstance(item, dict):
+            # Skip labelled metadata (granule/dataset counts, OSM density).
+            if str(item.get("value_unit") or "") in (
+                    "granules", "datasets", "features/km²", "features/km2"):
+                continue
+            v = _as_float(item.get("value"))
+            if v is None:
+                continue
+            entry = dict(item)
+            entry["value"] = v
+            entry.setdefault("source", "request")
+            entry.setdefault("unit", CANONICAL_META[cid][1])
+            entry.setdefault("status", "ok")
+            out[cid] = entry
+        else:
+            v = _as_float(item)
+            if v is not None:
+                out[cid] = {"value": v, "unit": CANONICAL_META[cid][1],
+                            "source": "request", "actual_date": None,
+                            "fallback": None, "status": "ok",
+                            "detail": "Value supplied in the request."}
+    return out
+
+
+_extraction_store: dict | None = None  # key -> stored extraction record
+
+
+def _extraction_key(lat: float, lon: float, date: str) -> str:
+    return f"{lat:.2f},{lon:.2f}|{date}"
+
+
+def _load_extraction_store() -> dict:
+    global _extraction_store
+    if _extraction_store is None:
+        _extraction_store = {}
+        path = LOG_DIR / "last_extractions.json"
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text())
+                if isinstance(loaded, dict):
+                    _extraction_store = loaded
+            except Exception:
+                _extraction_store = {}
+    return _extraction_store
+
+
+def _store_extraction(lat: float, lon: float, date: str, values: dict,
+                      statuses: dict, extraction_id) -> str:
+    """Store the last extraction in memory + file, keyed by rounded
+    lat/lon + date, so a later /api/analyze for the same place/date
+    conditions on these values. Keeps the 50 most recent records."""
+    store = _load_extraction_store()
+    key = _extraction_key(lat, lon, date)
+    store[key] = {
+        "lat": lat, "lon": lon, "date": date,
+        "extraction_id": extraction_id,
+        "stored_at": datetime.now(timezone.utc).isoformat(),
+        "values": values, "component_statuses": statuses,
+    }
+    if len(store) > 50:
+        for old in sorted(store, key=lambda k: store[k].get("stored_at", ""))[:-50]:
+            del store[old]
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LOG_DIR / "last_extractions.json.tmp"
+        tmp.write_text(json.dumps(store))
+        tmp.replace(LOG_DIR / "last_extractions.json")
+    except Exception:
+        pass
+    return key
+
+
+def _stored_values_for(lat: float, lon: float, date: str):
+    """(values, match_info) for analysis: exact rounded lat/lon + date
+    first, else the latest extraction for the same rounded location
+    (disclosed in match_info), else ({}, None)."""
+    store = _load_extraction_store()
+    exact = store.get(_extraction_key(lat, lon, date))
+    if exact and exact.get("values"):
+        return exact["values"], {
+            "kind": "exact", "key": _extraction_key(lat, lon, date),
+            "detail": (f"Stored extraction {exact.get('extraction_id')} for "
+                       f"{lat:.2f},{lon:.2f} on {date} "
+                       f"(stored {str(exact.get('stored_at'))[:10]}).")}
+    prefix = f"{lat:.2f},{lon:.2f}|"
+    same_place = [(k, v) for k, v in store.items()
+                  if k.startswith(prefix) and v.get("values")]
+    if same_place:
+        key, record = max(same_place,
+                          key=lambda kv: kv[1].get("stored_at", ""))
+        return record["values"], {
+            "kind": "same-location-latest", "key": key,
+            "detail": (f"No stored extraction for {date}; using the latest "
+                       f"extraction for this location (bundle date "
+                       f"{record.get('date')}, stored "
+                       f"{str(record.get('stored_at'))[:10]}). Component "
+                       "actual_dates show the true observation windows.")}
+    return {}, None
+
 
 
 # Queued legs the browser cannot run. Each gets an honest backend
@@ -1837,109 +2980,263 @@ def _flood_evidence(bbox, dates):
             "count": total, "latest_available": latest_all}
 
 
+def _bundle_area_dates(payload: dict):
+    """(lat, lon, bbox, start, end) from a bundle, with honest defaults:
+    bbox centre when no point, last 30 days when no dates."""
+    area = payload.get("area") or {}
+    bbox = _valid_bbox(area.get("bbox"))
+    lat = _as_float(area.get("lat"))
+    lon = _as_float(area.get("lng", area.get("lon")))
+    if (lat is None or lon is None) and bbox:
+        lon = (bbox[0] + bbox[2]) / 2
+        lat = (bbox[1] + bbox[3]) / 2
+    if lat is not None and lon is not None and bbox is None:
+        bbox = [lon - 0.05, lat - 0.05, lon + 0.05, lat + 0.05]
+    dates = payload.get("dates") or {}
+    end = str(dates.get("end") or "")[:10] or _today_dhaka().strftime("%Y-%m-%d")
+    start = str(dates.get("start") or "")[:10] or (
+        (_parse_date(end) or _today_dhaka()) - timedelta(days=30)
+    ).strftime("%Y-%m-%d")
+    return lat, lon, bbox, start, end
+
+
 def _process_extraction_bundle(payload: dict) -> dict:
-    """Per-component backend status transitions for one bundle."""
+    """Values-first bundle processing.
+
+    1. Accept numeric values already in the bundle (entry.value,
+       OpenAQ raw measurement lists, OSM counts, top-level
+       values/extracted_values).
+    2. Fill every missing canonical component from alternative
+       sources: NASA POWER (C08/C09/C10/C15), Open-Meteo air quality
+       (C01-C07), Open-Meteo soil/elevation (C17/C29a), cached OSM
+       counts with retry (C23-C27), POWER-climatology SPI (C20),
+       flood CMR passthrough (C19, evidence only), and labelled
+       static-reference values for the rest (incl. UNDRR C30).
+    3. Derive C14 (from C13) and C16 (from C15).
+    4. Store the extraction (memory + file) keyed by rounded
+       lat/lon + bundle end date for later analysis.
+
+    Returns component_statuses for ALL canonical components + C14/C16,
+    each {status: ok|derived (flood passthrough may be
+    ok|not-found|queued), value, unit, source, actual_date,
+    actual_start, actual_end, fallback, detail, handler}, plus the
+    extracted_values map analysis consumes."""
     manifest = payload.get("manifest") or {}
     key_statuses = manifest.get("key_statuses") or {}
     earthdata = str(key_statuses.get("earthdata") or "missing")
     cams = str(key_statuses.get("cams") or "missing")
-    area = payload.get("area") or {}
-    bbox = _valid_bbox(area.get("bbox"))
-    statuses: dict[str, dict] = {}
+    lat, lon, bbox, start, end = _bundle_area_dates(payload)
     components = payload.get("components")
     if not isinstance(components, list):
         components = []
+    incoming: dict[str, dict] = {}
     for entry in components:
-        if not isinstance(entry, dict):
-            continue
-        cid = str(entry.get("id") or "")
-        if not cid:
-            continue
-        incoming = str(entry.get("status") or "")
-        if cid in ("C09", "C10"):
-            if earthdata in ("missing", "expired", "invalid"):
-                statuses[cid] = {
-                    "status": "needs-key", "handler": _QUEUED_HANDLERS[cid],
-                    "detail": (
-                        f"MERRA-2 queued for backend, but the Earthdata "
-                        f"token is {earthdata} — regenerate the token and "
-                        "enter it in the API keys popup. No value invented; "
-                        "analysis uses the median-conditioned fallback.")}
+        if isinstance(entry, dict) and entry.get("id"):
+            incoming[str(entry["id"])] = entry
+
+    values: dict[str, dict] = {}
+    # Top-level values map (frontend may send values/extracted_values).
+    for field in ("values", "extracted_values"):
+        values.update(_normalize_extracted_values(payload.get(field)))
+    # Per-component bundle values.
+    for cid, entry in incoming.items():
+        if cid in CANONICAL_META and cid not in values:
+            parsed = _entry_from_raw(cid, entry, bbox)
+            if parsed is not None:
+                values[cid] = parsed
+
+    def _fill(cid: str, entry: dict | None, alternative: bool = True):
+        if entry is None or cid in values:
+            return
+        entry = dict(entry)
+        _inc = incoming.get(cid) or {}
+        if alternative and (str(_inc.get("status") or "") not in ("", "ok")
+                            or _inc.get("fallback")):
+            fb = entry.get("fallback")
+            entry["fallback"] = ("alternative-source" if not fb
+                                 else f"alternative-source+{fb}")
+        values[cid] = entry
+
+    missing = lambda: [c for c in CANONICAL_COMPONENTS if c not in values]
+
+    if lat is not None and lon is not None:
+        # NASA POWER: C08/C09/C10/C15 (+ precip for the C20 SPI approx).
+        power_cids = [c for c in ("C08", "C09", "C10", "C15") if c in missing()]
+        if power_cids or "C20" in missing():
+            params = [POWER_COMPONENT_PARAMS[c][0] for c in power_cids]
+            if "C20" in missing() and "PRECTOTCORR" not in params:
+                params.append("PRECTOTCORR")
+            power = _power_daily(lat, lon, start, end, params)
+            if power.get("ok"):
+                for cid, entry in (power.get("component_values") or {}).items():
+                    _fill(cid, entry)
+                if "C20" in missing():
+                    precip = (power.get("means") or {}).get("PRECTOTCORR")
+                    _fill("C20", _spi_entry(lat, lon, precip,
+                                            power.get("actual_end")))
+        # Open-Meteo air quality: C01-C07 (when OpenAQ gave no values).
+        if any(c in missing() for c in OM_AQ_COMPONENT_VARS):
+            aq = _openmeteo_airquality(lat, lon, start, end)
+            if aq.get("ok"):
+                for cid, entry in (aq.get("component_values") or {}).items():
+                    _fill(cid, entry)
+        if "C17" in missing():
+            _fill("C17", _openmeteo_soil(lat, lon, start, end))
+        if "C29a" in missing():
+            _fill("C29a", _openmeteo_elevation(lat, lon))
+
+    # OSM C23-C27: sequential counts, cache-first, one retry round for
+    # failures (C24 included — its planet-wide-clause bug is fixed by
+    # server-side bbox on every clause).
+    osm_failed = []
+    if bbox is not None:
+        for cid in ("C23", "C24", "C25", "C26", "C27"):
+            if cid not in missing():
+                continue
+            result = _osm_count_cached(cid, bbox)
+            if result.get("count") is not None:
+                _fill(cid, _osm_derived_entry(cid, result["count"], bbox, result))
             else:
-                statuses[cid] = {
-                    "status": "queued", "handler": _QUEUED_HANDLERS[cid],
-                    "detail": (
-                        "MERRA-2 queued for backend: GES DISC is not "
-                        "browser-callable and this service holds no "
-                        "Earthdata token value (key values never leave "
-                        "the browser), so the leg stays queued until the "
-                        "token is provisioned server-side. Analysis uses "
-                        "the median-conditioned fallback.")}
-        elif cid == "C19" and incoming in ("queued", "unavailable", "error"):
-            # Backend flood evidence leg (CMR LANCE granules).
-            if bbox is None:
-                statuses[cid] = {
-                    "status": "queued", "handler": _QUEUED_HANDLERS[cid],
-                    "detail": ("Flood leg queued for backend CMR check, "
-                               "but the bundle carries no valid bbox.")}
-            else:
-                try:
-                    statuses[cid] = _flood_evidence(
-                        bbox, payload.get("dates") or {})
-                except Exception:
-                    statuses[cid] = {
-                        "status": "queued",
-                        "handler": _QUEUED_HANDLERS[cid],
-                        "detail": ("Flood CMR check could not reach NASA "
-                                   "CMR in this run — queued for retry, "
-                                   "not a no-data result. Analysis uses "
-                                   "the median-conditioned fallback.")}
-        elif cid == "C30a":
+                osm_failed.append((cid, result))
+        for cid, _first in osm_failed:  # retry round (mirrors are flaky)
+            time.sleep(1)
+            result = _osm_count_cached(cid, bbox)
+            if result.get("count") is not None:
+                entry = _osm_derived_entry(cid, result["count"], bbox, result)
+                entry["detail"] += " (succeeded on backend retry)"
+                _fill(cid, entry)
+
+    # Flood: CMR granule evidence passthrough, converted to a labelled
+    # derived extent so the final table never shows queued/not-found:
+    # 0 granules in range -> 0.0 (with the NRT-retention caveat);
+    # granules present -> 0.1 presence proxy (the reference low
+    # threshold; granule counts are not an extent fraction). CMR
+    # unreachable -> labelled static reference with the reason.
+    flood_status = None
+    if "C19" not in values:
+        incoming_status = str((incoming.get("C19") or {}).get("status") or "")
+        if bbox is not None:
+            try:
+                flood_status = _flood_evidence(bbox, {"start": start, "end": end})
+            except Exception:
+                flood_status = None
+        if flood_status is not None and flood_status.get("count") is not None:
+            count = flood_status["count"]
+            values["C19"] = {
+                "value": 0.0 if count == 0 else 0.1, "unit": "fraction",
+                "source": "NASA LANCE flood (CMR) evidence",
+                "actual_date": flood_status.get("latest_available"),
+                "actual_start": start, "actual_end": end,
+                "fallback": "flood-passthrough", "status": "derived",
+                "count": count,
+                "detail": (flood_status.get("detail") or "") + (
+                    " Derived extent 0.0: no flood granules in range "
+                    "(NRT retention caveat above — absence of granules "
+                    "is not proof of no flooding)."
+                    if count == 0 else
+                    " Derived extent 0.1 presence proxy: flood granules "
+                    "present in range; granule count is not an extent "
+                    "fraction.")}
+            flood_status = None
+        elif flood_status is None:
+            entry = _static_reference_entry(
+                "C19", "Flood CMR check could not reach NASA CMR in this "
+                       "run; labelled static reference until a later "
+                       "extraction checks granule evidence.")
+            entry["fallback"] = "static-reference+flood-passthrough"
+            values["C19"] = entry
+
+    # Everything still missing: labelled static reference (incl. UNDRR
+    # C30a/C30b, C11-C13, C18, C21, C22, C28, and any alternative
+    # source that was unreachable in this run).
+    for cid in missing():
+        if cid == "C19":
+            continue  # flood passthrough above
+        reason = ("No point value source is wired for this component; "
+                  "analysis scores the labelled static reference."
+                  if cid in ("C11", "C12", "C13", "C18", "C21", "C22",
+                             "C28", "C30a", "C30b", "C29b")
+                  else "Alternative source unreachable in this run; "
+                       "analysis scores the labelled static reference "
+                       "until a later extraction fills a real value.")
+        _fill(cid, _static_reference_entry(cid, reason), alternative=False)
+
+    # Derived C14 / C16 from the filled C13 / C15 values.
+    if "C14" not in values and _as_float((values.get("C13") or {}).get("value")) is not None:
+        c13 = values["C13"]["value"]
+        frac = c13 / 100.0 if c13 > 1 else c13
+        values["C14"] = {
+            "value": round(min(1.0, max(0.0, frac)), 4), "unit": "fraction",
+            "source": f"derived from C13 ({values['C13'].get('source')})",
+            "actual_date": values["C13"].get("actual_date"),
+            "actual_start": values["C13"].get("actual_start"),
+            "actual_end": values["C13"].get("actual_end"),
+            "fallback": values["C13"].get("fallback"), "status": "derived",
+            "detail": f"Impervious fraction derived from C13 built-up = {c13}%."}
+    if "C16" not in values and _as_float((values.get("C15") or {}).get("value")) is not None:
+        c15 = values["C15"]["value"]
+        values["C16"] = {
+            "value": round(min(1.0, max(0.0, c15 / 50.0)), 4), "unit": "index",
+            "source": f"derived from C15 ({values['C15'].get('source')})",
+            "actual_date": values["C15"].get("actual_date"),
+            "actual_start": values["C15"].get("actual_start"),
+            "actual_end": values["C15"].get("actual_end"),
+            "fallback": values["C15"].get("fallback"), "status": "derived",
+            "detail": f"Extreme-rainfall index min(1, C15/50) from C15 = {c15} mm/day."}
+
+    statuses: dict[str, dict] = {}
+    for cid in list(CANONICAL_COMPONENTS) + ["C14", "C16"]:
+        entry = values.get(cid)
+        if entry is not None:
             statuses[cid] = {
-                "status": "queued", "handler": _QUEUED_HANDLERS[cid],
-                "detail": ("Disaster exposure queued: UNDRR Sendai "
-                           "Framework Monitor is national self-reporting "
-                           "with no public API for study-area values "
-                           "(checked 2026-12-23: UNDRR Datahub API "
-                           "returns 403, INFORM Risk Index service "
-                           "unavailable) — queued with exact reason, "
-                           "not faked. Analysis uses the "
-                           "median-conditioned fallback.")}
-        elif cid in OVERPASS_CLAUSES and incoming in (
-                "queued", "unavailable", "error"):
-            # Backend actually processes the OSM retry, sequentially.
-            if bbox is None:
-                statuses[cid] = {
-                    "status": "queued", "handler": "OpenStreetMap (Overpass)",
-                    "detail": ("OSM leg queued for backend Overpass retry, "
-                               "but the bundle carries no valid bbox.")}
-            else:
-                result = _overpass_count(cid, bbox)
-                statuses[cid] = {
-                    "status": result["status"],
-                    "handler": "OpenStreetMap (Overpass)",
-                    "detail": _osm_detail(cid, result),
-                    "count": result.get("count"),
-                    "osm_base_timestamp": result.get("osm_base_timestamp"),
-                    "extracted_at": result.get("extracted_at"),
-                    "endpoint": result.get("endpoint"),
-                }
-        elif incoming == "queued":
+                "status": entry.get("status") or "ok",
+                "value": entry.get("value"), "unit": entry.get("unit"),
+                "source": entry.get("source"),
+                "actual_date": entry.get("actual_date"),
+                "actual_start": entry.get("actual_start"),
+                "actual_end": entry.get("actual_end"),
+                "fallback": entry.get("fallback"),
+                "detail": entry.get("detail"),
+                "handler": entry.get("source"),
+            }
+            if entry.get("count") is not None:
+                statuses[cid]["count"] = entry["count"]
+        elif cid == "C19" and flood_status is not None:
             statuses[cid] = {
-                "status": "queued", "handler": "backend",
-                "detail": ("Queued for backend; no handler wired for "
-                           "this leg yet — queued, not dropped.")}
-        elif incoming == "needs-key":
+                "status": flood_status.get("status") or "not-found",
+                "value": None, "unit": CANONICAL_META[cid][1],
+                "source": flood_status.get("handler"),
+                "actual_date": flood_status.get("latest_available"),
+                "actual_start": None,
+                "actual_end": flood_status.get("latest_available"),
+                "fallback": "flood-passthrough",
+                "detail": flood_status.get("detail"),
+                "handler": flood_status.get("handler"),
+                "count": flood_status.get("count"),
+            }
+        else:  # only when lat/lon were missing entirely
             statuses[cid] = {
-                "status": "needs-key", "handler": "backend",
-                "detail": entry.get("evidence") or
-                          "Needs the matching API key in the popup."}
-        else:
-            statuses[cid] = {
-                "status": incoming or "recorded", "handler": "recorded",
-                "detail": entry.get("evidence") or "Recorded as extracted."}
+                "status": "queued", "value": None,
+                "unit": CANONICAL_META[cid][1], "source": None,
+                "actual_date": None, "actual_start": None, "actual_end": None,
+                "fallback": None, "handler": "backend",
+                "detail": ("Bundle carries no usable lat/lon, so no "
+                           "alternative source could be queried.")}
+
+    stored_key = None
+    if lat is not None and lon is not None:
+        stored_key = _store_extraction(lat, lon, end, values, statuses,
+                                       payload.get("extraction_id"))
+    n_values = len([c for c in CANONICAL_COMPONENTS if c in values])
     return {
         "component_statuses": statuses,
+        "extracted_values": values,
+        "values": values,
+        "n_components_with_values": n_values,
+        "n_components_total": len(CANONICAL_COMPONENTS),
+        "stored_key": stored_key,
+        "area": {"lat": lat, "lon": lon, "bbox": bbox},
+        "dates": {"start": start, "end": end},
         "queued": [cid for cid, st in statuses.items()
                    if st["status"] == "queued"],
         "needs_key": [cid for cid, st in statuses.items()
@@ -1951,6 +3248,10 @@ def _process_extraction_bundle(payload: dict) -> dict:
                         "the ADS retrieve jobs endpoint; pending only "
                         "until that check runs."),
         "earthdata_status": earthdata,
+        "earthdata_detail": (
+            "C09/C10 no longer wait on the Earthdata token: NASA POWER "
+            "fills them (labelled alternative source) while MERRA-2 "
+            f"stays queued (token {earthdata})."),
     }
 
 
@@ -1958,14 +3259,14 @@ def _process_extraction_bundle(payload: dict) -> dict:
 def extract(payload: dict):
     """Accept a data-extractor bundle (kind 'lupus-cortex-extraction').
 
-    Queued legs are processed into honest per-component status
-    transitions (see _process_extraction_bundle): OSM legs are retried
-    server-side via Overpass mirrors, MERRA-2 reports needs-key while
-    the Earthdata token is missing/expired/invalid, flood/UNDRR stay
-    queued with reasons, CAMS stays pending by design. The bundle and
-    its transitions are stored as one JSON line in extractions.jsonl.
-    Key values are never sent by the frontend and never stored here.
-    """
+    Values-first processing (see _process_extraction_bundle): bundle
+    values are accepted, missing values are filled from NASA POWER /
+    Open-Meteo / cached OSM / labelled static references, flood stays
+    a CMR-evidence passthrough, and the extraction is stored in
+    memory + file keyed by rounded lat/lon + date so /api/analyze
+    conditions on it. The bundle and its processing are also appended
+    to extractions.jsonl. Key values are never sent by the frontend
+    and never stored here."""
     if not isinstance(payload, dict):
         raise HTTPException(status_code=422, detail="bundle must be an object")
     processed = _process_extraction_bundle(payload)
@@ -1988,7 +3289,8 @@ def scenario(payload: dict):
     changes = payload.get("changes", {})
     date = payload.get("date") or "2025-12-15"
     try:
-        baseline = _build_report(lat, lon, name, date)
+        baseline = _build_report(lat, lon, name, date,
+                                 extracted_values=payload.get("extracted_values"))
     except Exception as e:  # noqa: BLE001 - degraded baseline, not a 500
         baseline = _degraded_report(lat, lon, name, date, e)
     return {
