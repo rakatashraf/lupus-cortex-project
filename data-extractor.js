@@ -277,8 +277,12 @@
     } catch (_) { return null; }
   }
   function camsFormatOk(value) {
-    var i = String(value).indexOf(':');
-    return i > 0 && i < String(value).length - 1;
+    /* Current Copernicus ADS personal access token is a single UUID;
+     * legacy keys were uid:key. Accept either. */
+    var v = String(value).trim();
+    if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(v)) return true;
+    var i = v.indexOf(':');
+    return i > 0 && i < v.length - 1;
   }
   /* Live verification. Returns { ok, status, expiresAt, error, transient }.
    * transient = true means the check itself failed (network / server
@@ -330,9 +334,9 @@
     }
     if (provider === 'cams') {
       /* The browser cannot call CAMS ADS (no CORS; the API needs a POST
-       * retrieve), so only the uid:key shape is checked here. The backend
+       * retrieve), so only the token shape is checked here. The backend
        * verifies the key when it runs. */
-      if (!camsFormatOk(value)) return Promise.resolve({ ok: false, status: 'invalid', expiresAt: null, error: 'CAMS ADS key must look like uid:key — two parts separated by a colon.', transient: false });
+      if (!camsFormatOk(value)) return Promise.resolve({ ok: false, status: 'invalid', expiresAt: null, error: 'CAMS ADS key must be a personal access token (UUID) or legacy uid:key.', transient: false });
       return verifyViaBackend(provider, value).then(function (res) {
         if (res) return res;
         return { ok: true, status: 'pending', expiresAt: null, error: '', transient: false };

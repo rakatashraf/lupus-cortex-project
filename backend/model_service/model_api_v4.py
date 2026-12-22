@@ -1221,9 +1221,13 @@ def verify_key(payload: dict):
             "https://api.openaq.org/v3/locations?limit=1",
             headers={"X-API-Key": value, "Accept": "application/json"})
     elif provider == "cams":
-        if ":" not in value or value.startswith(":") or value.endswith(":"):
+        import re as _re
+        _v = value.strip()
+        _uuid = _re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _v)
+        _legacy = ":" in _v and not _v.startswith(":") and not _v.endswith(":")
+        if not (_uuid or _legacy):
             return {"ok": False, "status": "invalid",
-                    "error": "CAMS ADS key must look like uid:key.", "transient": False}
+                    "error": "CAMS ADS key must be a personal access token (UUID) or legacy uid:key.", "transient": False}
         # ADS exposes no lightweight authenticated check (its process
         # list is public: invalid tokens still return 200), so CAMS
         # stays 'pending' here; the real check is the first retrieve.
