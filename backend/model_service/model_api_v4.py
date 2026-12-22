@@ -1203,6 +1203,50 @@ def dashboard(req: AnalyzeRequest):
     return analyze(req)
 
 
+@app.post("/api/verify-key")
+def verify_key(payload: dict):
+    """Verify a provider API key server-side. The key value is used for
+    this one upstream check only — never logged, never stored.
+    OpenAQ/CAMS cannot be checked from the browser (CORS preflight /
+    no CORS), so the frontend delegates here; Earthdata stays
+    browser-direct. Returns the frontend's verify-result shape."""
+    import urllib.request
+    import urllib.error
+    provider = str(payload.get("provider", ""))
+    value = str(payload.get("value", ""))
+    if not value:
+        return {"ok": False, "status": "invalid", "error": "Empty key.", "transient": False}
+    if provider == "openaq":
+        req = urllib.request.Request(
+            "https://api.openaq.org/v3/locations?limit=1",
+            headers={"X-API-Key": value, "Accept": "application/json"})
+    elif provider == "cams":
+        if ":" not in value or value.startswith(":") or value.endswith(":"):
+            return {"ok": False, "status": "invalid",
+                    "error": "CAMS ADS key must look like uid:key.", "transient": False}
+        # ADS exposes no lightweight authenticated check (its process
+        # list is public: invalid tokens still return 200), so CAMS
+        # stays 'pending' here; the real check is the first retrieve.
+        return {"ok": True, "status": "pending", "error": "", "transient": False}
+    else:
+        return {"ok": False, "status": "invalid",
+                "error": "Unknown provider.", "transient": False}
+    try:
+        with urllib.request.urlopen(req, timeout=20) as res:
+            code = res.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    except Exception:
+        return {"ok": False, "status": "invalid", "transient": True,
+                "error": "Backend could not reach the provider. Try again."}
+    if code == 200:
+        return {"ok": True, "status": "verified", "error": "", "transient": False}
+    if code in (401, 403):
+        return {"ok": False, "status": "invalid", "transient": False,
+                "error": "Provider rejected the key (HTTP %d). Check the key and try again." % code}
+    return {"ok": False, "status": "invalid", "transient": True,
+            "error": "Provider returned HTTP %d — key could not be verified. Try again." % code}
+
 @app.post("/api/extract")
 def extract(payload: dict):
     """Accept a data-extractor bundle (kind 'lupus-cortex-extraction').
