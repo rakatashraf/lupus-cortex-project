@@ -297,7 +297,7 @@
         });
     }
     if (provider === 'earthdata') {
-      return fetchWithTimeout(CMR_BASE + '/granules.json?page_size=0', { headers: { 'Authorization': 'Bearer ' + value } }, 15000)
+      return fetchWithTimeout(CMR_BASE + '/collections.json?page_size=1', { headers: { 'Authorization': 'Bearer ' + value } }, 15000)
         .then(function (res) {
           if (res.status === 200) {
             var exp = decodeJwtExp(value);
