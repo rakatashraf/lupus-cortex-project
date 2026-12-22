@@ -284,17 +284,34 @@
    * transient = true means the check itself failed (network / server
    * error), so the result says nothing about the key. Only 401/403 prove
    * a key is invalid. Nothing is stored here — callers decide. */
+  /* OpenAQ/CAMS cannot be verified browser-direct: OpenAQ's gateway
+   * rejects the CORS preflight that the X-API-Key header triggers
+   * (OPTIONS -> 401/405, no Allow-Methods/Headers), so the fetch dies
+   * as "Failed to fetch" for every key. Verification therefore goes
+   * through the model backend (POST /api/verify-key), which checks the
+   * key server-side and never logs it. Backend offline -> 'pending',
+   * exactly like CAMS, never a false network error. */
+  function verifyViaBackend(provider, value) {
+    return fetchWithTimeout(apiBaseNow() + '/api/verify-key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: provider, value: value })
+    }, 20000).then(function (res) {
+      if (res.status === 404) return null; /* old backend without the endpoint */
+      return res.json().catch(function () { return null; }).then(function (body) {
+        if (!body || typeof body.ok !== 'boolean') return null;
+        return { ok: body.ok, status: body.status || (body.ok ? 'verified' : 'invalid'),
+                 expiresAt: body.expiresAt || null, error: body.error || '',
+                 transient: !!body.transient };
+      });
+    }).catch(function () { return null; });
+  }
   function verifyProvider(provider, value) {
     if (provider === 'openaq') {
-      return fetchWithTimeout(OPENAQ_BASE + '/locations?limit=1', { headers: { 'X-API-Key': value, 'Accept': 'application/json' } }, 15000)
-        .then(function (res) {
-          if (res.status === 200) return { ok: true, status: 'verified', expiresAt: null, error: '', transient: false };
-          if (res.status === 401 || res.status === 403) return { ok: false, status: 'invalid', expiresAt: null, error: 'OpenAQ rejected the key (HTTP ' + res.status + '). Check the key and try again.', transient: false };
-          return { ok: false, status: 'invalid', expiresAt: null, error: 'OpenAQ returned HTTP ' + res.status + ' — the key could not be verified. Try again.', transient: true };
-        })
-        .catch(function (err) {
-          return { ok: false, status: 'invalid', expiresAt: null, error: 'Could not reach OpenAQ (' + (err && err.message ? err.message : 'network error') + '). Check your connection and try again.', transient: true };
-        });
+      return verifyViaBackend(provider, value).then(function (res) {
+        if (res) return res;
+        return { ok: true, status: 'pending', expiresAt: null, error: '', transient: false };
+      });
     }
     if (provider === 'earthdata') {
       return fetchWithTimeout(CMR_BASE + '/collections.json?page_size=1', { headers: { 'Authorization': 'Bearer ' + value } }, 15000)
@@ -316,7 +333,10 @@
        * retrieve), so only the uid:key shape is checked here. The backend
        * verifies the key when it runs. */
       if (!camsFormatOk(value)) return Promise.resolve({ ok: false, status: 'invalid', expiresAt: null, error: 'CAMS ADS key must look like uid:key — two parts separated by a colon.', transient: false });
-      return Promise.resolve({ ok: true, status: 'pending', expiresAt: null, error: '', transient: false });
+      return verifyViaBackend(provider, value).then(function (res) {
+        if (res) return res;
+        return { ok: true, status: 'pending', expiresAt: null, error: '', transient: false };
+      });
     }
     return Promise.resolve({ ok: false, status: 'invalid', expiresAt: null, error: 'Unknown provider.', transient: false });
   }
@@ -349,7 +369,7 @@
   }
   function keyIsUsable(provider) {
     var s = getKeyStatuses()[provider];
-    return s === 'verified' || (provider === 'cams' && s === 'pending');
+    return s === 'verified' || s === 'pending';
   }
   /* Re-evaluate every stored key: flip past-expiry records to 'expired'
    * and live re-verify OpenAQ / Earthdata keys that carry no fixed expiry
