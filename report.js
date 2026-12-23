@@ -96,10 +96,10 @@
     +'.lxc-cert{position:relative;max-width:188mm;min-height:262mm;margin:0 auto;background:#fff;color:#17302a;'
     +'font-family:Georgia,"Times New Roman",serif;font-size:11.5pt;line-height:1.42;padding:14mm 15mm 11mm;box-sizing:border-box;'
     +'border:2.5px solid #0e7c66;outline:1px solid #b7d8cf;outline-offset:-7px}'
-    +'.lxc-watermark{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;opacity:.07;pointer-events:none;overflow:hidden}'
+    +'.lxc-watermark{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;opacity:.10;filter:brightness(0);pointer-events:none;overflow:hidden}'
     +'.lxc-watermark-logo{width:125mm;height:auto;max-height:125mm}'
     +'.lxc-head{display:flex;align-items:center;gap:14px;border-bottom:1.5px solid #0e7c66;padding-bottom:9px;position:relative}'
-    +'.lxc-logo{height:52px;width:auto;max-width:180px;object-fit:contain}'
+    +'.lxc-logo{height:52px;width:auto;max-width:180px;object-fit:contain;filter:brightness(0);opacity:.88}'
     +'.lxc-logo-text{font-weight:700;color:#0e7c66}'
     +'.lxc-brand{font-size:19pt;font-weight:700;letter-spacing:2.5px;color:#0b5c4c}'
     +'.lxc-tag{font-size:9.5pt;font-style:italic;color:#47635b}'
@@ -116,7 +116,10 @@
     +'.lxc-sign div{flex:1}.lxc-sign span{display:block;border-bottom:1px solid #17302a;height:34px;margin-bottom:6px}'
     +'.lxc-cert footer{text-align:center;font-size:8.5pt;color:#6b837b;margin-top:14px}'
     +'@media print{body>*{display:none!important}#lxcOverlay{display:block!important;position:static;background:none;padding:0;overflow:visible}'
-    +'.lxc-toolbar{display:none!important}.lxc-cert{max-width:none;min-height:0;height:262mm;margin:0;page-break-inside:avoid;break-inside:avoid}}';
+    +'.lxc-toolbar{display:none!important}.lxc-cert{max-width:none;min-height:0;height:246mm;margin:0;padding:8mm 10mm 6mm;font-size:10.4pt;line-height:1.32;page-break-inside:avoid;break-inside:avoid;-webkit-print-color-adjust:exact;print-color-adjust:exact}'
+    +'.lxc-cert h1{font-size:15pt;margin:8px 0 3px}.lxc-brand{font-size:17pt}.lxc-logo{height:44px}.lxc-head{padding-bottom:6px}'
+    +'.lxc-cert table{font-size:8.6pt;margin:6px 0}.lxc-cert th,.lxc-cert td{padding:2.2px 5px}.lxc-meta{margin-bottom:6px}'
+    +'.lxc-rec{padding:6px 9px}.lxc-sign{margin-top:16px}.lxc-cert footer{margin-top:8px}}';
 
   function ensureStyle(){
     if(document.getElementById('lxcStyle'))return;
