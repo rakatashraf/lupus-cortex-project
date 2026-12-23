@@ -97,6 +97,14 @@
     return report;
   }
 
-  window.CortexAnalysis = { request, ingest, snapshot: () => ({ ...state }) };
+  async function fetchLiveReport() {
+    /* Fresh every call: randomised live search on the backend, report
+     * text is never cached in the browser. */
+    const r = state.request || {};
+    const res = await fetch(`${apiBase}/api/report/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r) });
+    if (!res.ok) throw new Error(`Live report failed (${res.status}).`);
+    return res.json();
+  }
+  window.CortexAnalysis = { request, ingest, fetchLiveReport, snapshot: () => ({ ...state }) };
   window.addEventListener('cortex:place-selected', event => request(event.detail));
 }());

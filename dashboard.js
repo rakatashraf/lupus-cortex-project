@@ -282,6 +282,7 @@ function renderDashboardFromAnalysis(report) {
   renderDashboard(appState.healthData);
   currentReport = report;
   renderTrendsSection(report);
+  renderLiveReportSection(report);
 }
 
 function statusIcon(s) {
@@ -1951,3 +1952,61 @@ async function handleCoordsApply() {
     });
   }
 })();
+
+
+/* ---- Live natural-language report (searched fresh every analysis) ---- */
+let liveReportSeq = 0;
+function liveReportContainer() {
+  let el = document.getElementById('liveReportSection');
+  if (!el) {
+    el = document.createElement('section');
+    el.id = 'liveReportSection';
+    el.className = 'live-report-section';
+    const anchor = document.getElementById('indicesGrid') || document.querySelector('main') || document.body;
+    anchor.parentNode.insertBefore(el, anchor.nextSibling);
+  }
+  return el;
+}
+async function renderLiveReportSection(report) {
+  const seq = ++liveReportSeq;
+  const el = liveReportContainer();
+  el.innerHTML = '<h3 class="tab-heading">Index-by-Index Analysis, Master Plan &amp; Global Case Studies</h3>' +
+    '<p class="tab-sub">Searching the internet live for this place and these scores — fresh sources every run, nothing cached…</p>';
+  try {
+    const live = await window.CortexAnalysis.fetchLiveReport();
+    if (seq !== liveReportSeq) return; // superseded by a newer analysis
+    const esc = escapeDashboardText;
+    const cite = r => `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)}, searched live)`;
+    const idxHtml = (live.index_by_index || []).map(s => `
+      <article class="live-report-index">
+        <h4>${esc(s.index)} — ${esc(s.name || '')}: ${s.score ?? '—'}/100 (${esc(s.label || '')})</h4>
+        <p>${esc(s.narrative)}</p>
+        ${s.warnings?.length ? `<p><strong>Warnings:</strong> ${s.warnings.map(esc).join(' ')}</p>` : ''}
+        ${s.suggestions?.length ? `<p><strong>Suggestions:</strong></p><ul class="insight-list">${s.suggestions.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+        <p class="tab-sub">Live query: “${esc(s.search?.query || '')}” · Sources: ${(s.search?.results || []).map(cite).join(' · ') || 'none returned this run'}</p>
+      </article>`).join('');
+    const planHtml = `<table class="detail-table"><thead><tr><th>Stakeholder</th><th>Horizon</th><th>What to do</th><th>How</th></tr></thead><tbody>${
+      (live.master_plan?.stakeholders || []).map(r => `<tr><td>${esc(r.stakeholder)}</td><td>${esc(r.horizon)}</td><td>${esc(r.what)}</td><td>${esc(r.how)}</td></tr>`).join('')
+    }</tbody></table>`;
+    const caseHtml = (live.global_case_studies || []).map((c, i) => `
+      <article class="live-report-case">
+        <h4>#${i + 1} — ${esc(c.title || 'No live source this run')} (matches ${esc(c.index)}${c.matched_bottleneck ? ', bottleneck ' + esc(c.matched_bottleneck) : ''})</h4>
+        ${c.url ? `<p><strong>Exact problem:</strong> ${esc(c.exact_problem)}</p>
+        <p><strong>How they detected it:</strong> ${esc(c.how_detected)}</p>
+        <p><strong>How they planned to solve it:</strong> ${esc(c.how_planned)}</p>
+        <p><strong>Planning timeline:</strong> ${esc(c.timeline)}</p>
+        <p><strong>Measurable result:</strong> ${esc(c.measurable_result)}</p>
+        <p class="tab-sub">Source: ${cite(c)}</p>` : `<p>${esc(c.note || '')}</p>`}
+      </article>`).join('');
+    el.innerHTML = `<h3 class="tab-heading">Index-by-Index Analysis, Master Plan &amp; Global Case Studies</h3>
+      <p>${esc(live.summary)}</p>
+      <h3 class="tab-heading">A. Index-by-Index Breakdown</h3>${idxHtml}
+      <h3 class="tab-heading">B. Overall Strategic Master Plan</h3>${planHtml}
+      <h3 class="tab-heading">C. Global Real-World Case Studies (Live Internet Search)</h3>${caseHtml}
+      <p class="tab-sub">${esc(live.method)}</p>`;
+  } catch (e) {
+    if (seq !== liveReportSeq) return;
+    el.innerHTML = '<h3 class="tab-heading">Live Analysis Report</h3><p class="tab-sub">Live report unavailable: ' +
+      escapeDashboardText(e.message) + ' Scores above are unaffected; re-run analysis to search again.</p>';
+  }
+}

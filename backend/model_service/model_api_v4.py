@@ -1505,7 +1505,7 @@ def root():
         "endpoints": ["/health", "/predict", "/api/analyze", "/api/dashboard",
                       "/api/extract", "/api/scenario", "/api/verify-key",
                       "/api/proxy/openaq", "/api/proxy/worldpop", "/api/overpass",
-                      "/api/proxy/power", "/api/proxy/airquality"],
+                      "/api/proxy/power", "/api/proxy/airquality", "/api/report/live"],
         "docs": "/docs",
     }
 
@@ -1587,6 +1587,20 @@ def analyze(req: AnalyzeRequest):
         report = _degraded_report(req.lat, req.lon, req.name, date, e)
     _log_analysis(report, req.lat, req.lon, req.name, date)
     return report
+
+
+@app.post("/api/report/live")
+def live_report(req: AnalyzeRequest):
+    """Fresh natural-language report: model scores + randomised live
+    web search per index (nothing cached/canned). See live_report.py."""
+    from live_report import build_live_report
+    date = req.date or "2025-12-15"
+    try:
+        report = _build_report(req.lat, req.lon, req.name, date,
+                               extracted_values=req.extracted_values)
+    except Exception as e:
+        report = _degraded_report(req.lat, req.lon, req.name, date, e)
+    return build_live_report(report)
 
 
 @app.post("/api/dashboard")
