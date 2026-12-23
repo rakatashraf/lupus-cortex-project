@@ -507,7 +507,7 @@ if (document.readyState === 'loading') {
     const report = event.detail;
     const quality = report.data_quality || {};
     const location = report.location || {};
-    setStatus('CURRENT ANALYSIS', `${location.name || 'Selected location'} | ${Number(location.lat).toFixed(4)}, ${Number(location.lon ?? location.lng).toFixed(4)}`, `Coverage: ${quality.coverage_pct ?? quality.coverage ?? '—'}% | Components: ${quality.n_components_available ?? '—'}/${quality.n_components_total ?? '—'} | Extracted: ${quality.n_components_extracted ?? '—'}`, 'ready');
+    setStatus('CURRENT ANALYSIS', `${location.name || 'Selected location'} | ${Number(location.lat).toFixed(4)}, ${Number(location.lon ?? location.lng).toFixed(4)}`, `Coverage: ${quality.coverage_pct ?? quality.coverage ?? '—'}% | Components: ${quality.n_components_available ?? '—'}/${quality.n_components_total ?? '—'} | Extracted: ${quality.n_components_extracted ?? '—'}${report.scoring_version ? ` | Scoring v${report.scoring_version}` : ''}${report.domain && !report.domain.in_study_area ? ' | ⚠ Out of study area — unvalidated extrapolation' : ''}`, 'ready');
     if (typeof renderDashboardFromAnalysis === 'function') renderDashboardFromAnalysis(report);
   });
   if (refresh) refresh.addEventListener('click', () => window.CortexAnalysis?.request?.(appState.currentLocation));

@@ -687,9 +687,16 @@
   /* 6. Area + date selection                                            */
   /* ------------------------------------------------------------------ */
   function currentPoint() {
-    var loc = (typeof window.appState !== 'undefined' && window.appState.currentLocation) || null;
-    if (loc && Number.isFinite(Number(loc.lat)) && Number.isFinite(Number(loc.lng))) {
-      return { lat: Number(loc.lat), lng: Number(loc.lng), name: loc.name || 'Selected location' };
+    /* app.js declares `const appState` (lexical global, never on
+     * window) — reading window.appState made auto-analysis a no-op. */
+    var candidates = [selectedArea, lastBundle && lastBundle.area];
+    try { candidates.push(typeof appState !== 'undefined' ? appState.currentLocation : null); } catch (_) {}
+    candidates.push(window.appState && window.appState.currentLocation);
+    for (var i = 0; i < candidates.length; i++) {
+      var loc = candidates[i];
+      if (loc && Number.isFinite(Number(loc.lat)) && Number.isFinite(Number(loc.lng ?? loc.lon))) {
+        return { lat: Number(loc.lat), lng: Number(loc.lng ?? loc.lon), name: loc.name || 'Selected location' };
+      }
     }
     return null;
   }

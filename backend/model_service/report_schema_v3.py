@@ -60,12 +60,16 @@ INDEX_DEFS = {
             "target": 76, "components": ["C30a", "C30b", "C29a", "C29b"]},
 }
 
-# HWI weights (documented, versioned)
+# HWI weights v2.0 (2026-12-23, Rakat-approved full rescale): all nine
+# indices contribute (TAI/CRI/DRI were zero-weight in v1.0). Weights sum
+# to 1.00; missing indices are renormalized over the available weights.
+# Historical scores change under v2.0 and are not comparable with v1.0.
 HWI_WEIGHTS = {
-    "AQHI": 0.25, "UHVI": 0.20, "HAI": 0.15, "WSII": 0.15,
-    "SCI": 0.15, "GEAI": 0.10,
+    "AQHI": 0.18, "UHVI": 0.16, "GEAI": 0.10, "WSII": 0.12,
+    "TAI": 0.10, "HAI": 0.12, "CRI": 0.08, "SCI": 0.08, "DRI": 0.06,
 }
-HWI_VERSION = "1.0"
+HWI_VERSION = "2.0"
+SCORING_VERSION = "2.0"  # component score bands, full [0,100] reachable
 
 SCORE_LABELS = [
     (81, 100, "Perfect"),
@@ -78,10 +82,12 @@ SCORE_LABELS = [
 def score_label(score: float | None) -> str:
     if score is None:
         return "Unavailable"
-    for lo, hi, label in SCORE_LABELS:
-        if lo <= score <= hi:
+    # Continuous thresholds: fractional scores (e.g. 60.3) must label,
+    # never fall through the old integer-band gaps.
+    for lo, _hi, label in SCORE_LABELS:
+        if score >= lo:
             return label
-    return "Unavailable"
+    return "Harmful"
 
 
 def report_skeleton() -> dict:
@@ -96,7 +102,10 @@ def report_skeleton() -> dict:
                          "n_components_total": 30, "notes": []},
         "components": {},   # canonical_id -> component result
         "indices": {},       # index key -> {score, label, components, method, coverage}
-        "hwi": {"score": None, "label": None, "method": f"weighted mean v{HWI_VERSION}"},
+        "hwi": {"score": None, "label": None, "status": None, "version": HWI_VERSION,
+                "method": f"weighted mean of 9 indices v{HWI_VERSION}, missing renormalized"},
+        "scoring_version": SCORING_VERSION,
+        "domain": None,
         "analysis": {"summary": None, "findings": [], "risks": []},
         "history": {"trend": None, "anomalies": []},
         "forecasts": {"horizon": None, "values": [], "uncertainty": None, "note": None},

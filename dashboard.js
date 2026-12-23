@@ -16,7 +16,7 @@ const urbanIndices = [
     target: 76
   },
   {
-    key: 'GEA',
+    key: 'GEAI',
     name: 'Green Environment Accessibility Index',
     category: 'Ecological Condition',
     description: 'Measures vegetation condition, green-space coverage, and green-space access.',
@@ -98,7 +98,9 @@ async function fetchUrbanHealthData() {
     updateLoadingState(true);
     
     const analysisState = window.CortexAnalysis?.snapshot?.();
-    if (analysisState?.status === 'ready' && analysisState.analysis) {
+    const snapLoc = analysisState?.analysis?.location;
+    const snapMatches = snapLoc && Math.abs(Number(snapLoc.lat) - lat) < 0.01 && Math.abs(Number(snapLoc.lon ?? snapLoc.lng) - lng) < 0.01;
+    if (analysisState?.status === 'ready' && analysisState.analysis && snapMatches) {
       renderDashboardFromAnalysis(analysisState.analysis);
     } else {
       renderDashboardUnavailable(analysisState?.status === 'awaiting_model');
@@ -119,7 +121,7 @@ function renderDashboard(data) {
   const scoreEl = document.getElementById('overallScore');
   const statusEl = document.getElementById('scoreStatus');
   
-  if (scoreEl) scoreEl.textContent = Number.isFinite(Number(data.overall_score)) ? data.overall_score : '—';
+  if (scoreEl) scoreEl.textContent = (data.overall_score != null && Number.isFinite(Number(data.overall_score))) ? data.overall_score : '—';
   const coverage = Number(data.data_quality?.coverage_pct ?? data.data_quality?.coverage);
   if (statusEl) statusEl.textContent = Number.isFinite(coverage) ? `Data coverage: ${coverage}%` : 'Data coverage unavailable';
 
@@ -128,7 +130,7 @@ function renderDashboard(data) {
   const hwiStatusEl = document.getElementById('hwiStatus');
   const hwiCard = document.getElementById('hwiScoreCard');
   if (hwiScoreEl) hwiScoreEl.textContent = hwi ? hwi.score : '—';
-  if (hwiStatusEl) hwiStatusEl.textContent = hwi?.status || 'Data unavailable';
+  if (hwiStatusEl) hwiStatusEl.textContent = hwi ? ((hwi.label || hwi.status || statusFromScore(Number(hwi.score))) + (hwi.is_partial ? ` — Partial, missing ${(hwi.missing_indices || []).join(', ') || 'some indices'} (${hwi.weight_coverage_pct ?? '—'}% weight)` : '') + (hwi.version ? ` · scoring v${hwi.version}` : '')) : 'Data unavailable';
   if (hwiCard) hwiCard.onclick = () => openIndexDetail('HWI', hwi);
   const overallCard = document.getElementById('overallScore')?.closest('.overall-score-card');
   if (overallCard) {
@@ -1764,6 +1766,7 @@ function setLocation(lat, lng, displayName) {
   trendsIndexSelected = null;
   trendsCompSelected = null;
   renderTrendsSection(null);
+  renderDashboardUnavailable(true); // clear stale Overall/HWI cards for the new place
 
   const label = document.getElementById('currentLocation');
   if (label) {

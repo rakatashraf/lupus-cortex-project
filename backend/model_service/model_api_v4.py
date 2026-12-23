@@ -83,7 +83,7 @@ from pydantic import BaseModel, field_validator
 
 from report_schema_v3 import (
     SCHEMA_VERSION, CANONICAL_COMPONENTS, INDICES, INDEX_DEFS,
-    HWI_WEIGHTS, HWI_VERSION, score_label, report_skeleton, validate_report,
+    HWI_WEIGHTS, HWI_VERSION, SCORING_VERSION, score_label, report_skeleton, validate_report,
 )
 from index_detail import build_index_detail, build_hwi_detail
 
@@ -165,6 +165,20 @@ CANONICAL_META = {
 
 # Static measured-only components (same values/notes as the v3 service).
 # These have no trained RF model but have valid static measurements.
+STUDY_BBOX = {"lat_min": 22.80, "lat_max": 24.80, "lon_min": 89.24, "lon_max": 91.31}
+
+
+def _domain_status(lat: float, lon: float) -> dict:
+    inside = (STUDY_BBOX["lat_min"] <= lat <= STUDY_BBOX["lat_max"]
+              and STUDY_BBOX["lon_min"] <= lon <= STUDY_BBOX["lon_max"])
+    return {"in_study_area": inside, "study_bbox": STUDY_BBOX,
+            "warning": None if inside else (
+                "Out of study area: models were trained on 22.80-24.80N, "
+                "89.24-91.31E (Bangladesh). Scores outside are unvalidated "
+                "extrapolation (spatial transfer untested), not a measured "
+                "global assessment.")}
+
+
 STATIC_MEASURED = {
     "C29b": (2.5, "Static Copernicus DEM slope; 40 samples, measured-only (no temporal model)"),
     "C30b": (20.7, "Bangladesh 2025 HKH climate readiness; 16 cells, national static value"),
@@ -705,10 +719,50 @@ def _predict_rf(cid: str, lat: float, lon: float, date: str,
 
 # ---------- Scoring & report building (mirrors v3) ----------
 
-def _score(value: float | None, direction: str, ref: dict | None) -> float | None:
-    """Direction-aware 0-100 scoring using reference thresholds where available."""
+def _piecewise(value: float, points: list[tuple[float, float]]) -> float:
+    """Linear interpolation over (value, score) anchors, clamped [0,100]."""
+    if value <= points[0][0]:
+        return max(0.0, min(100.0, points[0][1]))
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if value <= x1:
+            return max(0.0, min(100.0, y0 + (y1 - y0) * (value - x0) / max(1e-9, x1 - x0)))
+    return max(0.0, min(100.0, points[-1][1]))
+
+
+# Scoring v2.0 comfort/context anchors (value -> score). Heat bands are
+# true comfort bands: C09 optimum 24-28C, C08 LST optimum 25-32C;
+# dangerous heat scores low (v1.0 inverted this, pinning normal
+# temperatures at the floor and scoring 40C near-maximum).
+_COMFORT_ANCHORS = {
+    "C08": [(-10, 0), (10, 35), (20, 70), (25, 100), (32, 100), (38, 70), (45, 30), (55, 0)],
+    "C09": [(-10, 0), (10, 40), (18, 75), (24, 100), (28, 100), (32, 75), (35, 45), (38, 20), (42, 0)],
+    "C10": [(0, 0), (30, 60), (40, 100), (60, 100), (80, 60), (100, 20)],
+    "C13": [(0, 60), (20, 100), (50, 100), (70, 60), (100, 20)],
+    "C15": [(0, 45), (2, 85), (5, 100), (20, 90), (50, 55), (100, 20), (300, 0)],
+    "C17": [(0, 0), (0.1, 60), (0.25, 100), (0.4, 75), (0.6, 35)],
+    "C18": [(0, 40), (0.05, 80), (0.1, 100), (0.4, 80), (1, 30)],
+    "C20": [(-3, 0), (-1.5, 40), (0, 100), (1.5, 40), (3, 0)],
+    "C21": [(0, 50), (500, 85), (2000, 100), (5000, 90), (20000, 55), (100000, 10)],
+    "C22": [(0, 100), (10, 85), (25, 45), (50, 15), (100, 0)],
+    "C28": [(0, 50), (0.5, 85), (2, 100), (10, 65), (50, 25), (100, 10)],
+    "C29a": [(-50, 20), (2, 70), (10, 100), (100, 90), (1000, 60), (8848, 10)],
+    "C29b": [(0, 100), (5, 85), (20, 40), (45, 10), (90, 0)],
+}
+
+
+def _score(value: float | None, direction: str, ref: dict | None,
+           cid: str | None = None) -> float | None:
+    """Scoring v2.0: full [0,100] reachable for every component.
+
+    Threshold components anchor reference_min->0/100, threshold_low,
+    threshold_high and reference_max piecewise (v1.0 clamped to
+    [25,90]/[45,85], compressing HWI to ~[34,88]). Comfort/context
+    components use _COMFORT_ANCHORS. Historical scores change.
+    """
     if value is None or value != value:
         return None
+    if cid in _COMFORT_ANCHORS:
+        return _piecewise(value, _COMFORT_ANCHORS[cid])
     try:
         t_low = float(ref["threshold_low"]) if ref and ref.get("threshold_low") else None
         t_high = float(ref["threshold_high"]) if ref and ref.get("threshold_high") else None
@@ -716,25 +770,19 @@ def _score(value: float | None, direction: str, ref: dict | None) -> float | Non
         rmax = float(ref["reference_max"]) if ref and ref.get("reference_max") else 100
     except (ValueError, TypeError):
         t_low, t_high, rmin, rmax = None, None, 0, 100
-
     if direction == "higher_is_better":
-        if t_low is None:
-            return max(0.0, min(100.0, 100 * (value - rmin) / max(1e-9, rmax - rmin)))
-        if value <= t_low: return 25.0
-        if value >= t_high: return 90.0
-        return 25 + 65 * (value - t_low) / max(1e-9, t_high - t_low)
+        if t_low is None or t_high is None:
+            return _piecewise(value, [(rmin, 0), (rmax, 100)])
+        return _piecewise(value, [(rmin, 0), (t_low, 40), (t_high, 85), (rmax, 100)])
     if direction == "lower_is_better":
-        if t_low is None:
-            return max(0.0, min(100.0, 100 * (1 - (value - rmin) / max(1e-9, rmax - rmin))))
-        if value <= t_low: return 90.0
-        if value >= t_high: return 25.0
-        return 90 - 65 * (value - t_low) / max(1e-9, t_high - t_low)
-    # context_dependent / optimal_range: score by distance from reference band centre
+        if t_low is None or t_high is None:
+            return _piecewise(value, [(rmin, 100), (rmax, 0)])
+        return _piecewise(value, [(rmin, 100), (t_low, 85), (t_high, 40), (rmax, 0)])
+    # Generic context/optimal: 100 at band centre, 65 at band edges, 0 far out.
     if t_low is not None and t_high is not None:
         centre = (t_low + t_high) / 2
         half = max(1e-9, (t_high - t_low) / 2)
-        dist = abs(value - centre) / half
-        return max(10.0, 85 - 40 * min(dist, 2) / 2)
+        return max(0.0, min(100.0, 100 - 35 * abs(value - centre) / half))
     return 55.0
 
 
@@ -896,7 +944,7 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
                if extracted.get("actual_date") else "") + ".")
         if extracted.get("unit"):
             unit = str(extracted["unit"])
-    elif cid in STATIC_MEASURED:
+    elif cid in STATIC_MEASURED and _domain_status(lat, lon)["in_study_area"]:
         value, note = STATIC_MEASURED[cid]
         availability = "measured"  # Static measured-only, no predictive model
         value_source = "static-measured"
@@ -904,12 +952,12 @@ def _component_result(cid: str, lat: float, lon: float, date: str,
         note = _UNAVAILABLE_NOTES.get(
             cid, "No trained RF model and no other validated source in this service.")
 
-    score = _score(value, direction, ref)
+    score = _score(value, direction, ref, cid)
     if served_extracted and isinstance(extracted, dict) \
             and _as_float(extracted.get("score")) is not None:
         # Derivation-supplied score (e.g. C23 ways/km² proxy, whose raw
         # density does not sit on the km/km² reference thresholds).
-        score = _as_float(extracted.get("score"))
+        score = max(0.0, min(100.0, _as_float(extracted.get("score"))))
     result = {
         "id": cid, "name": name, "value": value, "unit": unit,
         "score": round(score, 1) if score is not None else None,
@@ -1082,6 +1130,8 @@ def _build_report(lat: float, lon: float, name: str, date: str,
     report["analysis_id"] = f"lc-{uuid.uuid4().hex[:12]}"
     report["model_version"] = MODEL_VERSION
     report["location"] = {"lat": lat, "lon": lon, "name": name}
+    report["domain"] = _domain_status(lat, lon)
+    report["scoring_version"] = SCORING_VERSION
     now = datetime.now(timezone.utc).isoformat()
     report["time"] = {"analysis_utc": now, "analyzed_at": now,
                       "observation_period": "2015-01-01 to 2025-12-31"}
@@ -1216,6 +1266,9 @@ def _build_report(lat: float, lon: float, name: str, date: str,
     hwi_detail["available_indices"] = available_indices
     hwi_detail["missing_indices"] = missing_indices
     hwi_detail["is_partial"] = coverage_pct < 100
+    hwi_detail["status"] = hwi_label
+    hwi_detail["version"] = HWI_VERSION
+    hwi_detail["weights"] = dict(HWI_WEIGHTS)
     report["hwi"] = hwi_detail
 
     # Warnings aggregated from index details (naming specific components).
@@ -1231,6 +1284,12 @@ def _build_report(lat: float, lon: float, name: str, date: str,
                 "message": w["message"],
                 "confidence": "model-based",
             })
+    if not report["domain"]["in_study_area"]:
+        warnings.append({"severity": "high", "index": None,
+                         "index_name": None, "component": None,
+                         "component_name": None,
+                         "message": report["domain"]["warning"],
+                         "confidence": "domain-check"})
     report["warnings"] = warnings
 
     # Index-wise detailed analysis.

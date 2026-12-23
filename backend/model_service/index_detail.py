@@ -467,7 +467,7 @@ def build_hwi_detail(hwi_score, hwi_label, indices, weights):
     detail = {
         "score": hwi_score,
         "label": hwi_label,
-        "method": "Weighted mean of 6 domain indices (v1.0)",
+        "method": "Weighted mean of 9 domain indices (v2.0), missing renormalized",
         "weights": weights,
         "interpretation": (
             f"The Human Wellbeing Index of {hwi_score}/100 ({hwi_label}) means that, "

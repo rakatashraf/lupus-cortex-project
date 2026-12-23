@@ -2,6 +2,7 @@
   'use strict';
 
   const state = { status: 'idle', analysis: null, request: null, error: null };
+  let requestSeq = 0; // monotonic id: only the latest response may render
   /* Backend base: explicit window override first, then the URL saved from
    * the extractor's API-keys popup (localStorage), then the local model
    * backend default. The local backend runs on the Mac at 127.0.0.1:8100;
@@ -51,10 +52,11 @@
      * defaults to 2025-12-15 median-conditioned scores (stale UI). */
     const bundle = options.bundle || window.LUPUS_LAST_BUNDLE || null;
     const bundlePoint = bundle && (bundle.area || bundle.point || bundle.location) || null;
-    const bundleMatches = !bundlePoint || !Number.isFinite(Number(bundlePoint.lat)) || (Math.abs(Number(bundlePoint.lat) - lat) < 0.01 && Math.abs(Number(bundlePoint.lng ?? bundlePoint.lon) - lng) < 0.01);
+    const bundleMatches = !!bundlePoint && Number.isFinite(Number(bundlePoint.lat)) && (Math.abs(Number(bundlePoint.lat) - lat) < 0.01 && Math.abs(Number(bundlePoint.lng ?? bundlePoint.lon) - lng) < 0.01);
     const extractedValues = options.extracted_values || (bundleMatches ? (window.LUPUS_EXTRACTED_VALUES || null) : null);
     const date = options.date || location?.date || (bundleMatches && bundle && bundle.dates && (bundle.dates.end || bundle.dates.start)) || null;
     if (!extractedValues && state.status === 'awaiting_model' && state.request && state.request.lat === lat && state.request.lon === lng && Boolean(state.request.scenario) === Boolean(scenario)) return null;
+    const seq = ++requestSeq;
     state.status = 'awaiting_model'; state.error = null;
     state.request = {
       lat, lon: lng, name: location?.name || 'Selected location',
@@ -74,8 +76,13 @@
       const endpoint = `${apiBase}${scenario ? '/api/scenario' : '/api/analyze'}`;
       const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state.request) });
       if (!response.ok) throw new Error(`Analysis request failed (${response.status}).`);
-      return ingest(await response.json());
+      const report = await response.json();
+      if (seq !== requestSeq) return null; // superseded by a newer place/request
+      const rLat = Number(report.location?.lat), rLon = Number(report.location?.lon ?? report.location?.lng);
+      if (Number.isFinite(rLat) && (Math.abs(rLat - lat) > 0.05 || Math.abs(rLon - lng) > 0.05)) return null;
+      return ingest(report);
     } catch (error) {
+      if (seq !== requestSeq) return null;
       state.status = 'error'; state.error = error.message;
       emit('cortex:analysis-error', { ...state });
       return null;

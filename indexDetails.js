@@ -92,9 +92,10 @@ function makeDetail(key, name, category, target, codes) {
   };
 }
 
+/* Scoring/HWI v2.0 (2026-12-23): all nine indices, weights sum to 1. */
 const HWI_WEIGHTS = {
-  AQHI: 0.12, UHVI: 0.12, GEA: 0.12, WSII: 0.12, DRI: 0.12,
-  TAI: 0.10, HAI: 0.10, CRI: 0.10, SCI: 0.10
+  AQHI: 0.18, UHVI: 0.16, GEAI: 0.10, WSII: 0.12,
+  TAI: 0.10, HAI: 0.12, CRI: 0.08, SCI: 0.08, DRI: 0.06
 };
 
 function makeHwiDetail() {
@@ -137,7 +138,7 @@ function makeHwiDetail() {
 const INDEX_DETAILS = {
   AQHI: makeDetail('AQHI', 'Air Quality Health Index', 'Atmospheric Exposure', 78, ['PM2_5', 'PM10', 'NO2', 'O3', 'SO2', 'CO', 'AEROSOL_INDEX']),
   UHVI: makeDetail('UHVI', 'Urban Heat Vulnerability Index', 'Heat & Climate', 76, ['LST', 'AIR_TEMP', 'REL_HUMIDITY', 'BUILTUP_PCT', 'IMPERVIOUS_PCT', 'NDVI', 'POP_DENSITY', 'VULNERABLE_AGE_PCT', 'GREEN_ACCESS_PCT']),
-  GEA: makeDetail('GEA', 'Green Environment Accessibility Index', 'Ecological Condition', 78, ['NDVI', 'GREEN_SPACE_PCT', 'GREEN_ACCESS_PCT']),
+  GEAI: makeDetail('GEAI', 'Green Environment Accessibility Index', 'Ecological Condition', 78, ['NDVI', 'GREEN_SPACE_PCT', 'GREEN_ACCESS_PCT']),
   WSII: makeDetail('WSII', 'Water Security & Infrastructure Index', 'Water & Infrastructure', 75, ['PRECIPITATION', 'EXTREME_RAINFALL', 'SOIL_MOISTURE', 'SURFACE_WATER_EXTENT', 'FLOOD_EXTENT', 'DROUGHT_SPI', 'ELEVATION_SLOPE']),
   TAI: makeDetail('TAI', 'Transport Accessibility Index', 'Access Systems', 78, ['ROAD_DENSITY', 'TRANSPORT_ACCESS_PCT']),
   HAI: makeDetail('HAI', 'Healthcare Accessibility Index', 'Access Systems', 78, ['HOSPITAL_ACCESS', 'CRIT_INFRA_DENSITY', 'POP_DENSITY']),
