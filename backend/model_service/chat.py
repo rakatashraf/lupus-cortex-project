@@ -511,6 +511,50 @@ def _normalise_history(history):
     return rows
 
 
+def _focus_entity(text):
+    """Semantic topic of an assistant answer, not last-listed entity.
+
+    Overall/ranking answers name all nine indices (ending ...SCI, DRI),
+    so last-mention picks DRI even when the answer's point was the
+    weakest index (e.g. HAI). Prefer explicit focus statements.
+    """
+    patterns = [
+        (r"weakest indices (?:at \S+ )?are: ([A-Z]{3,4})\b", "index"),
+        (r"weakest (?:index )?(?:is|area is) ([A-Z]{3,4})\b", "index"),
+        (r"weakest index, ([A-Z]{3,4})\b", "index"),
+        (r"thing to watch is still the weakest index, ([A-Z]{3,4})\b", "index"),
+        (r"bottleneck is [^(]*\((C\d+[a-z]?)\)", "component"),
+        (r"^([A-Z]{3,4}) — [^—]+ — scores ", "index"),
+        (r"^([A-Z]{3,4}) is [\d.]+/100", "index"),
+    ]
+    for pattern, kind in patterns:
+        m = re.search(pattern, text)
+        if m:
+            key = m.group(1)
+            if kind == "index" and key in INDEX_META:
+                return ("index", key)
+            if kind == "component" and key in COMPONENT_META:
+                return ("component", key)
+    return None
+
+
+def _last_entity(text):
+    """Entity mentioned last by position (detect order is first-seen)."""
+    low = " " + text.lower() + " "
+    best = None  # (end, kind, key)
+    for ikey, phrases in INDEX_SYNONYMS.items():
+        for phrase in phrases:
+            span = _find_phrase(low, phrase)
+            if span and (best is None or span[1] > best[0]):
+                best = (span[1], "index", ikey)
+    for cid, phrases in COMPONENT_SYNONYMS.items():
+        for phrase in list(phrases) + [cid.lower()]:
+            span = _find_phrase(low, phrase)
+            if span and (best is None or span[1] >= best[0]):
+                best = (span[1], "component", cid)
+    return (best[1], best[2]) if best else None
+
+
 def _history_context(history):
     """Most recent entity/audience, user turns first.
 
@@ -530,17 +574,12 @@ def _history_context(history):
                 ctx["last_user_text"] = row["content"]
             indices, components = _detect_entities(row["content"])
             if ctx["entity"] is None and (indices or components):
-                # Last-mentioned entity in that turn wins.
-                if components and (not indices or row["role"] == "user"
-                                   and components[-1] and indices
-                                   and _component_is_last(row["content"],
-                                                          components[-1],
-                                                          indices[-1])):
-                    ctx["entity"] = ("component", components[-1])
-                elif indices:
-                    ctx["entity"] = ("index", indices[-1])
-                else:
-                    ctx["entity"] = ("component", components[-1])
+                # Assistant answers: semantic focus (weakest/bottleneck/
+                # lead index), never last-listed (DRI in the nine list).
+                # User turns: last-mentioned entity by position.
+                ctx["entity"] = (_focus_entity(row["content"])
+                                 if row["role"] != "user" else None) \
+                    or _last_entity(row["content"])
             if ctx["index"] is None and indices:
                 ctx["index"] = indices[-1]
             if ctx["component"] is None and components:
@@ -1531,6 +1570,7 @@ _WARNINGS = re.compile(
     r"needs? attention|worry|worried)\b", re.I)
 _WEAKEST = re.compile(
     r"\b(weakest|worst|lowest|poorest|dragging|drag(s)? .* down|"
+    r"hurt\w* .* most|harm\w* .* most|biggest drag|"
     r"needs? (the )?most (improvement|attention|work)|"
     r"most improvement)\b", re.I)
 _STRONGEST = re.compile(
