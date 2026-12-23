@@ -1339,6 +1339,20 @@ function updateTrendNotes() {
     if (el) el.textContent = trendSeriesKeys().length ? text
       : 'The model did not return historical series for this analysis. Re-run the analysis, or check the backend connection, then try again.';
   });
+  // The section-state and component notes embed historySourceNote()
+  // once at render time; refresh their "Showing: …" clause on every
+  // range change so the note can never lag the displayed window
+  // (e.g. still saying "Last 30 days" over a 90-day chart).
+  const latest = historicalLatestMs();
+  const showing = 'Showing: ' + trendRangeLabel() + (selectedTrendDays != null && latest != null
+    ? ' ending ' + trendDateLabel(new Date(latest).toISOString()) + '.' : '.');
+  ['lxTrendsState', 'lxTrendsCompNote'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el && /Showing: (Last \d+ days|All history)/.test(el.textContent)) {
+      el.textContent = el.textContent.replace(
+        /Showing: (Last \d+ days|All history)( ending [^.]+)?\./, showing);
+    }
+  });
 }
 function redrawAllTrendCharts() {
   updateTrendNotes();
