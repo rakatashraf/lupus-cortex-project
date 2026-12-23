@@ -356,15 +356,21 @@
   // Last analysed place, from the freshest source available. The
   // in-memory snapshot is empty after a page refresh, so fall back to
   // the extractor's last bundle (window, then its localStorage copy).
+  const LAST_PLACE_KEY = 'lupus_cortex_last_place';
+  function rememberPlace(place) {
+    if (!place) return;
+    try { localStorage.setItem(LAST_PLACE_KEY, JSON.stringify(place)); } catch (_) { /* ignore */ }
+  }
   function lastAnalysedPlace() {
     const snap = window.CortexAnalysis?.snapshot?.() || {};
     let bundle = window.LUPUS_LAST_BUNDLE || null;
-    if (!bundle) {
-      try { bundle = JSON.parse(localStorage.getItem('lupus_cortex_pending_bundle') || 'null'); }
-      catch (_) { bundle = null; }
-    }
+    let remembered = null;
+    try {
+      remembered = JSON.parse(localStorage.getItem(LAST_PLACE_KEY) || 'null');
+      if (!bundle) bundle = JSON.parse(localStorage.getItem('lupus_cortex_pending_bundle') || 'null');
+    } catch (_) { bundle = bundle || null; }
     const bundlePoint = bundle && (bundle.area || bundle.point || bundle.location);
-    const candidates = [snap.analysis?.location, snap.request, bundlePoint];
+    const candidates = [snap.analysis?.location, snap.request, remembered, bundlePoint];
     for (const c of candidates) {
       const lat = Number(c?.lat), lon = Number(c?.lon ?? c?.lng);
       if (Number.isFinite(lat) && lat >= -90 && lat <= 90
@@ -383,6 +389,7 @@
     if (!locInput) return;
     const place = lastAnalysedPlace();
     if (!place) return;
+    rememberPlace(place);
     const coords = `${place.lat}, ${place.lon}`;
     if (!locInput.value.trim() || locInput.value === locInput.dataset.prefilledCoords) {
       locInput.value = coords;
@@ -413,6 +420,7 @@
   }
 
   function analyzeScenario() {
+    prefillLocation(); // fill from last analysed place if still empty
     const coordinates = parseCoordinates(byId('usecaseLocation')?.value);
     let description = byId('usecaseDescription')?.value.trim();
     const name = byId('usecaseLocationName')?.value.trim() || 'Scenario location';
@@ -610,6 +618,15 @@
     autoInit();
   }
   document.addEventListener('click', () => setTimeout(autoInit, 0), true);
+  // The Use Cases inputs can mount after first load (and the last-place
+  // sources can arrive late), so keep prefilling briefly after load.
+  let prefillTries = 0;
+  const prefillTimer = setInterval(() => {
+    prefillLocation();
+    if (++prefillTries >= 30 || byId('usecaseLocation')?.value.trim()) {
+      clearInterval(prefillTimer);
+    }
+  }, 1000);
   if (!byId('analyzeScenarioBtn') && window.MutationObserver) {
     const observer = new MutationObserver(() => {
       if (byId('analyzeScenarioBtn')) { autoInit(); observer.disconnect(); }
@@ -619,6 +636,10 @@
   }
   window.addEventListener('cortex:analysis-request', () => prefillLocation());
   window.addEventListener('cortex:analysis-ready', e => {
+    const loc = e.detail?.location;
+    if (loc && Number.isFinite(Number(loc.lat))) {
+      rememberPlace({ lat: Number(loc.lat), lon: Number(loc.lon ?? loc.lng), name: loc.name || '' });
+    }
     prefillLocation();
     renderScenarioReport(e.detail);
   });
