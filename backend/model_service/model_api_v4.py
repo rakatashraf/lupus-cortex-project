@@ -98,6 +98,7 @@ from report_schema_v3 import (
 from index_detail import build_index_detail, build_hwi_detail, build_overall_detail
 from history import (DYNAMIC_COMPONENTS, build_history, empty_history,
                      history_range)
+from scenario import build_scenario_result
 
 BASE = Path(os.environ.get("LUPUS_V4_BASE", ".") or ".")
 MODELS_DIR = Path(os.environ.get("LUPUS_V4_MODELS_DIR") or (BASE / "models"))
@@ -3469,24 +3470,31 @@ def extract(payload: dict):
 
 @app.post("/api/scenario")
 def scenario(payload: dict):
-    """Scenario analysis: baseline report + documented assumption deltas."""
+    """Use Case / Scenario Lab.
+
+    Accepts the frontend shape {lat, lon, name, date, extracted_values,
+    scenario: {description, changes}} (top-level description/changes
+    also accepted). Returns the full baseline report at top level (so
+    the dashboard renders it like any analysis) plus a `scenario`
+    comparison: documented assumption deltas applied to component
+    scores, indices recomputed, Overall (9) and HWI (6) separate.
+    """
     lat = float(payload.get("lat", 23.8103))
     lon = float(payload.get("lon", 90.4125))
-    name = payload.get("name", "Scenario location")
-    changes = payload.get("changes", {})
-    date = payload.get("date") or "2025-12-15"
+    scen_in = payload.get("scenario") if isinstance(payload.get("scenario"), dict) else {}
+    name = (payload.get("name") or scen_in.get("requested_location_name")
+            or "Scenario location")
+    description = str(scen_in.get("description") or payload.get("description") or "")
+    changes = scen_in.get("changes") or payload.get("changes") or {}
+    date = payload.get("date") or payload.get("date_end") or "2025-12-15"
     try:
         baseline = _build_report(lat, lon, name, date,
                                  extracted_values=payload.get("extracted_values"))
     except Exception as e:  # noqa: BLE001 - degraded baseline, not a 500
         baseline = _degraded_report(lat, lon, name, date, e)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "baseline": baseline,
-        "scenario_changes": changes,
-        "note": ("Scenario deltas are assumption-based, not model-predicted. "
-                 "Supported variables: green_space_change_pct, emission_change_pct. "
-                 "Unsupported variables are reported, not invented."),
-        "assumptions": ["Linear response assumed for documented deltas only.",
-                        "Baseline predictions use median-feature inference (see report data_quality notes)."],
-    }
+    result = build_scenario_result(
+        baseline, description, changes, INDEX_DEFS,
+        OVERALL_WEIGHTS, HWI_WEIGHTS, score_label)
+    baseline["scenario"] = result
+    baseline["scenario_changes"] = changes
+    return baseline
