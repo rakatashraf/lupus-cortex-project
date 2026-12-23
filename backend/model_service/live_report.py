@@ -23,15 +23,15 @@ from concurrent.futures import ThreadPoolExecutor
 UA = {"User-Agent": "LupusCortex/2.0 live-report research"}
 
 INDEX_TOPICS = {
-    "AQHI": ("air quality PM2.5 PM10 NO2 health", ["pm2.5", "air pollution", "particulate", "no2"]),
-    "UHVI": ("urban heat island vulnerability cooling", ["heat", "urban heat", "cooling", "temperature"]),
-    "GEAI": ("urban green space NDVI accessibility biodiversity", ["green space", "ndvi", "vegetation", "biodiversity"]),
-    "WSII": ("water security precipitation soil moisture flood drought", ["water", "flood", "drought", "precipitation"]),
-    "TAI": ("public transport accessibility road density planning", ["transport", "accessibility", "transit", "road"]),
-    "HAI": ("hospital healthcare accessibility planning", ["hospital", "healthcare", "accessibility", "health"]),
-    "CRI": ("climate resilience disaster readiness flood", ["resilience", "disaster", "flood", "climate"]),
-    "SCI": ("social vulnerability population density urban planning", ["vulnerability", "population", "urban", "social"]),
-    "DRI": ("disaster readiness early warning preparedness", ["disaster", "preparedness", "early warning", "readiness"]),
+    "AQHI": ("air quality PM2.5 PM10 NO2 health", ["pm2.5", "air pollution", "particulate", "no2", "air quality", "pm10", "ozone", "emissions"]),
+    "UHVI": ("urban heat island vulnerability cooling", ["heat", "urban heat", "cooling", "temperature", "heat island", "shade"]),
+    "GEAI": ("urban green space NDVI accessibility biodiversity", ["green space", "ndvi", "vegetation", "biodiversity", "urban green", "trees", "park"]),
+    "WSII": ("water security precipitation soil moisture flood drought", ["water", "flood", "drought", "precipitation", "rainfall", "soil moisture"]),
+    "TAI": ("public transport accessibility road density planning", ["transport", "accessibility", "transit", "road", "bus", "mobility"]),
+    "HAI": ("hospital healthcare accessibility planning", ["hospital", "healthcare", "accessibility", "health", "clinic", "medical"]),
+    "CRI": ("climate resilience disaster readiness flood", ["resilience", "disaster", "flood", "climate", "adaptation", "risk"]),
+    "SCI": ("social vulnerability population density urban planning", ["vulnerability", "population", "urban", "social", "density", "inequality"]),
+    "DRI": ("disaster readiness early warning preparedness", ["disaster", "preparedness", "early warning", "readiness", "emergency", "evacuation"]),
 }
 QUERY_FRAMES = [
     "{topic} case study city results",
@@ -106,9 +106,33 @@ def _search_bing(query):
 PROVIDERS = [_search_ddg, _search_wikipedia, _search_crossref, _search_bing]
 
 
+# Titles naming a specific disease/condition are off-topic for every index
+# (e.g. a Parkinson's page mentioning air pollution once). Air-quality
+# respiratory terms (asthma, respiratory) stay allowed for AQHI/HAI.
+OFF_TOPIC_TITLE = (
+    "parkinson", "alzheimer", "dementia", "diabetes", "cancer", "covid",
+    "influenza", "malaria", "dengue", "hiv/aids", "tuberculosis",
+    "hepatitis", "stroke", "autism", "schizophrenia", "epilepsy",
+    "multiple sclerosis", "arthritis", "obesity", "depression",
+)
+
+
 def _relevant(result, keywords):
     text = (result["title"] + " " + result["snippet"]).lower()
     return sum(1 for k in keywords if k in text)
+
+
+def _on_topic(result, keywords):
+    """Strict gate: >=2 distinct topic keywords, at least one in the title
+    or the first keyword (core term) present, and no off-topic title."""
+    title = result["title"].lower()
+    if any(term in title for term in OFF_TOPIC_TITLE):
+        return False
+    hits = _relevant(result, keywords)
+    if hits < 2:
+        return False
+    return any(k in title for k in keywords) or (keywords and keywords[0] in
+                                                 (title + " " + result["snippet"].lower()))
 
 
 def live_search(topic, keywords, rng, want=3):
@@ -122,7 +146,7 @@ def live_search(topic, keywords, rng, want=3):
             break
         try:
             got = [r for r in fn(query) if r["title"] and r["url"].startswith("http")]
-            got = [r for r in got if _relevant(r, keywords) >= 1]
+            got = [r for r in got if _on_topic(r, keywords)]
             results.extend(got)
         except Exception as e:  # provider down -> next, disclosed
             errors.append(f"{fn.__name__}: {type(e).__name__}")

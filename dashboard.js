@@ -377,8 +377,23 @@ function directionAwareComponentScore(component) {
 }
 
 function renderComponentsTab(d) {
-  const liveComponents = currentIndexDetail?.liveIndex?.components?.length ? currentIndexDetail.liveIndex.components : [];
-  if (liveComponents.length) return renderComponentsTable(liveComponents, true);
+  const liveRaw = currentIndexDetail?.liveIndex?.components?.length ? currentIndexDetail.liveIndex.components : [];
+  if (liveRaw.length) {
+    // Live rows carry id/name/value/unit/score only; merge defined metadata
+    // (weight/direction/unit/calculation) by canonical id so no cell renders
+    // "undefined". Rows with neither id nor name are dropped.
+    const definedById = new Map((d.components || []).map(c => [c.canonicalId || c.id || c.name, c]));
+    const liveComponents = liveRaw
+      .filter(c => c && (c.id || c.canonicalId || c.name))
+      .map(c => ({ ...(definedById.get(c.id || c.canonicalId) || {}), ...c,
+        canonicalId: c.canonicalId || c.id,
+        name: c.name || definedById.get(c.id)?.name || c.id,
+        weight: c.weight ?? definedById.get(c.id)?.weight,
+        direction: c.direction || definedById.get(c.id)?.direction,
+        unit: c.unit || definedById.get(c.id)?.unit,
+        calculation: c.calculation || definedById.get(c.id)?.calculation }));
+    if (liveComponents.length) return renderComponentsTable(liveComponents, true);
+  }
   const defined = d.components || [];
   if (!defined.length) return '<h3 class="tab-heading">Component Breakdown</h3><p class="tab-sub">Component data unavailable. Scores and values are shown only when returned by the model.</p>';
   return renderComponentsTable(defined, false);
@@ -394,12 +409,12 @@ function renderComponentsTable(components, isLive) {
       : '<strong>awaiting model</strong>';
     return `
     <tr>
-      <td class="col-name">${c.canonicalId ? c.canonicalId + ' · ' : ''}${c.name}</td>
-      <td>${c.weight}%</td>
+      <td class="col-name">${c.canonicalId ? c.canonicalId + ' · ' : ''}${c.name || c.canonicalId || 'Component'}</td>
+      <td>${Number.isFinite(Number(c.weight)) ? Number(c.weight).toFixed(1) + '%' : 'Equal share'}</td>
       <td>${c.direction || 'Mixed'}</td>
       <td>${scoreCell}</td>
       <td><span class="component-condition ${rowClass}">${condition}</span></td>
-      <td>${c.unit}</td>
+      <td>${c.unit || '—'}</td>
       <td>${c.calculation || 'Source-specific normalization'}</td>
       <td>
         <div class="mini-bar ${rowClass}"><span style="width:${Number.isFinite(score) ? score : 0}%"></span></div>
