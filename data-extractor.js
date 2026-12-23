@@ -255,6 +255,26 @@
     var d = new Date(Date.UTC(y, mo - 1, da));
     return d.getUTCFullYear() === y && d.getUTCMonth() === mo - 1 && d.getUTCDate() === da;
   }
+  /* Free-text date entry: accept YYYY-MM-DD (preferred), YYYY/MM/DD,
+   * DD/MM/YYYY and DD-MM-YYYY, normalize to YYYY-MM-DD. Returns ''
+   * when unparseable. Native <input type=date> segment typing proved
+   * unreliable, so the fields are plain text (see initDateInputs). */
+  function parseDateInput(value) {
+    if (typeof value !== 'string') return '';
+    var v = value.trim();
+    if (isISODate(v)) return v;
+    var m = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(v);
+    if (m) {
+      var iso1 = m[1] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[3]).slice(-2);
+      return isISODate(iso1) ? iso1 : '';
+    }
+    m = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/.exec(v);
+    if (m) {
+      var iso2 = m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+      return isISODate(iso2) ? iso2 : '';
+    }
+    return '';
+  }
   /* Pure date-range validation — the ONLY rules are:
    *   - both dates present and real calendar dates,
    *   - start <= end (a single day, start == end, is allowed),
@@ -264,15 +284,17 @@
    * the clamped value when clamping applied. */
   function normalizeDateRange(start, end, today) {
     var t = isISODate(today) ? today : todayISO();
-    var s = typeof start === 'string' ? start.trim() : '';
-    var e = typeof end === 'string' ? end.trim() : '';
+    var sRaw = typeof start === 'string' ? start.trim() : '';
+    var eRaw = typeof end === 'string' ? end.trim() : '';
+    var s = parseDateInput(sRaw) || sRaw;
+    var e = parseDateInput(eRaw) || eRaw;
     var errors = [], notices = [];
     if (!s || !e) {
       errors.push('Choose a date range (start and end date).');
       return { ok: false, start: s, end: e, errors: errors, notices: notices };
     }
-    if (!isISODate(s)) errors.push('Start date "' + s + '" is not a valid date (use YYYY-MM-DD).');
-    if (!isISODate(e)) errors.push('End date "' + e + '" is not a valid date (use YYYY-MM-DD).');
+    if (!isISODate(s)) errors.push('Start date "' + s + '" is not a valid date (type YYYY-MM-DD, e.g. 2025-01-15).');
+    if (!isISODate(e)) errors.push('End date "' + e + '" is not a valid date (type YYYY-MM-DD, e.g. 2025-01-15).');
     if (errors.length) return { ok: false, start: s, end: e, errors: errors, notices: notices };
     if (e > t) {
       notices.push('End date ' + e + ' is in the future — clamped to today (' + t + ').');
@@ -789,7 +811,10 @@
     var norm = normalizeDateRange(typedStart, typedEnd, today);
     /* Show the clamp in the field itself so what is extracted is
      * exactly what the user sees. */
-    if (applyClamp !== false && norm.ok && endEl && typedEnd && norm.end !== typedEnd) endEl.value = norm.end;
+    if (applyClamp !== false && norm.ok) {
+      if (startEl && norm.start && norm.start !== typedStart) startEl.value = norm.start;
+      if (endEl && norm.end && norm.end !== typedEnd) endEl.value = norm.end;
+    }
     return {
       mode: 'range', start: norm.start, end: norm.end,
       beyondTraining: norm.end > TRAINING_WINDOW_END,
@@ -857,16 +882,34 @@
    * today, start capped at the chosen end. Typing is never blocked —
    * out-of-rule typed values surface via refreshDateFeedback. */
   function syncDateInputConstraints() {
-    var today = todayISO();
-    var startEl = $('lxDateStart'), endEl = $('lxDateEnd');
-    if (startEl) {
-      startEl.removeAttribute('min');
-      startEl.max = (endEl && isISODate(endEl.value) && endEl.value < today) ? endEl.value : today;
-    }
-    if (endEl) {
-      endEl.removeAttribute('min');
-      endEl.max = today;
-    }
+    /* Free-text fields: no min/max/segment constraints at all. The
+     * only rules live in normalizeDateRange (start <= end, end not
+     * future — clamped with a notice). */
+    ['lxDateStart', 'lxDateEnd'].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.removeAttribute('min');
+      el.removeAttribute('max');
+    });
+  }
+  /* Rewrite a parseable typed value to canonical YYYY-MM-DD on
+   * blur/change, so what is extracted is exactly what is shown. */
+  function normalizeDateField(el) {
+    if (!el || !el.value) return;
+    var iso = parseDateInput(el.value);
+    if (iso && iso !== el.value) el.value = iso;
+  }
+  /* Helper text in the markup still claims a 2015 floor — correct it. */
+  function fixDateHelperText() {
+    var wrap = $('lxDateRangeInputs');
+    var scope = wrap && wrap.parentNode ? wrap.parentNode : document;
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    scope.querySelectorAll('p, small, span, div, label').forEach(function (el) {
+      if (el.children && el.children.length) return;
+      if (/Dates must be between 2015-01-01 and today/i.test(el.textContent || '')) {
+        el.textContent = 'Type dates freely as YYYY-MM-DD (DD/MM/YYYY also accepted). Any historical range; end date cannot be in the future.';
+      }
+    });
   }
   function onCustomDateEdited() {
     customDatesEdited = true;
@@ -2177,13 +2220,22 @@
     var start = $('lxDateStart'); var end = $('lxDateEnd');
     [start, end].forEach(function (el) {
       if (!el) return;
-      /* Free typing + native picker regardless of markup: strip any
-       * readonly/disabled/min floor the HTML may carry (index.html
-       * is not part of this fix, so the JS guarantees editability). */
+      /* Free-text entry: native date segment typing is unreliable
+       * (focus sticks in the year segment), so convert to plain
+       * text regardless of markup and strip every constraint. */
       el.removeAttribute('readonly');
       el.removeAttribute('disabled');
       el.removeAttribute('min');
-      if (el.type !== 'date') { try { el.type = 'date'; } catch (_) { /* keep markup type */ } }
+      el.removeAttribute('max');
+      try { el.type = 'text'; } catch (_) { /* keep markup type */ }
+      el.setAttribute('inputmode', 'numeric');
+      el.setAttribute('placeholder', 'YYYY-MM-DD');
+      el.setAttribute('autocomplete', 'off');
+      el.setAttribute('spellcheck', 'false');
+      if (!el.dataset.lxDateBlurBound) {
+        el.dataset.lxDateBlurBound = '1';
+        el.addEventListener('blur', function () { normalizeDateField(el); refreshDateFeedback(); });
+      }
     });
     /* Defaults only before the user has ever edited: reopening the
      * panel must never overwrite (or refill over) typed values. */
@@ -2192,6 +2244,7 @@
       if (end && !end.value) end.value = today;
     }
     syncDateInputConstraints();
+    fixDateHelperText();
     toggleDateInputs();
     ensureDateWarningEl();
   }
