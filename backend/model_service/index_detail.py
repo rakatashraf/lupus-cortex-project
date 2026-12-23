@@ -442,8 +442,8 @@ def _interventions_for(ikey, level):
     return table.get(ikey, {}).get(level, [])
 
 
-def build_hwi_detail(hwi_score, hwi_label, indices, weights):
-    """Perfect HWI breakdown with per-index contributions."""
+def build_hwi_detail(hwi_score, hwi_label, indices, weights, title="Human Wellbeing Index"):
+    """Aggregate breakdown with per-index contributions (HWI 6 / Overall 9)."""
     contributions = []
     wsum, wtot = 0.0, 0.0
     for ikey, w in weights.items():
@@ -467,10 +467,10 @@ def build_hwi_detail(hwi_score, hwi_label, indices, weights):
     detail = {
         "score": hwi_score,
         "label": hwi_label,
-        "method": "Weighted mean of 9 domain indices (v2.0), missing renormalized",
+        "method": f"Weighted mean of {len(weights)} domain indices (v2.1), missing renormalized",
         "weights": weights,
         "interpretation": (
-            f"The Human Wellbeing Index of {hwi_score}/100 ({hwi_label}) means that, "
+            f"The {title} of {hwi_score}/100 ({hwi_label}) means that, "
             f"across air quality, heat, healthcare access, water security, social vulnerability, "
             f"and green environment, the area is {hwi_label.lower()}. "
         ),
@@ -482,7 +482,12 @@ def build_hwi_detail(hwi_score, hwi_label, indices, weights):
         wl = contributions[0]
         detail["interpretation"] += (
             f"The weakest pillar is {wl['index_name']} ({wl['index']}) at {wl['score']}/100. "
-            f"Lifting it by 10 points would raise the HWI by {round(wl['weight']*10, 1)} points. "
+            f"Lifting it by 10 points would raise the {title} by {round(wl['weight']*10, 1)} points. "
             f"This is where intervention money works hardest."
         )
     return detail
+
+
+def build_overall_detail(score, label, indices, weights):
+    """Overall (all 9 indices) breakdown; distinct from HWI (6 indices)."""
+    return build_hwi_detail(score, label, indices, weights, title="Overall Score")

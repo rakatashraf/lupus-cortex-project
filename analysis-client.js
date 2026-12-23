@@ -52,9 +52,16 @@
      * defaults to 2025-12-15 median-conditioned scores (stale UI). */
     const bundle = options.bundle || window.LUPUS_LAST_BUNDLE || null;
     const bundlePoint = bundle && (bundle.area || bundle.point || bundle.location) || null;
-    const bundleMatches = !!bundlePoint && Number.isFinite(Number(bundlePoint.lat)) && (Math.abs(Number(bundlePoint.lat) - lat) < 0.01 && Math.abs(Number(bundlePoint.lng ?? bundlePoint.lon) - lng) < 0.01);
+    const bundlePointMatches = !!bundlePoint && Number.isFinite(Number(bundlePoint.lat)) && (Math.abs(Number(bundlePoint.lat) - lat) < 0.01 && Math.abs(Number(bundlePoint.lng ?? bundlePoint.lon) - lng) < 0.01);
+    /* User-typed custom range (extractor) wins over any preset/stale
+     * bundle date. A cached bundle is only reused when it was
+     * extracted for exactly the requested range — otherwise its
+     * values/date would silently override what the user typed. */
+    const dates = options.dates || location?.dates || null;
+    const bundleDatesMatch = !dates || !!(bundle && bundle.dates && bundle.dates.start === dates.start && bundle.dates.end === dates.end);
+    const bundleMatches = bundlePointMatches && bundleDatesMatch;
     const extractedValues = options.extracted_values || (bundleMatches ? (window.LUPUS_EXTRACTED_VALUES || null) : null);
-    const date = options.date || location?.date || (bundleMatches && bundle && bundle.dates && (bundle.dates.end || bundle.dates.start)) || null;
+    const date = (dates && (dates.end || dates.start)) || options.date || location?.date || (bundleMatches && bundle && bundle.dates && (bundle.dates.end || bundle.dates.start)) || null;
     if (!extractedValues && state.status === 'awaiting_model' && state.request && state.request.lat === lat && state.request.lon === lng && Boolean(state.request.scenario) === Boolean(scenario)) return null;
     const seq = ++requestSeq;
     state.status = 'awaiting_model'; state.error = null;
@@ -63,6 +70,8 @@
       requested_at: new Date().toISOString(),
       scenario,
       ...(date ? { date } : {}),
+      ...(dates && dates.start ? { date_start: dates.start } : {}),
+      ...(dates && dates.end ? { date_end: dates.end } : {}),
       ...(extractedValues ? { extracted_values: extractedValues } : {})
     };
     emit('cortex:analysis-request', { ...state.request });
@@ -97,13 +106,32 @@
     return report;
   }
 
-  async function fetchLiveReport() {
+  async function fetchLiveReport(indexKey) {
     /* Fresh every call: randomised live search on the backend, report
-     * text is never cached in the browser. */
+     * text is never cached in the browser. Per-index on demand: pass one
+     * index key (or 'HWI') when its tab opens — the backend then runs only
+     * that index's searches instead of all nine upfront (~25 s). The
+     * already-computed model report rides along (trimmed) so the backend
+     * does not re-run the model just to narrate its scores. */
     const r = state.request || {};
-    const res = await fetch(`${apiBase}/api/report/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(r) });
-    if (!res.ok) throw new Error(`Live report failed (${res.status}).`);
-    return res.json();
+    const a = state.analysis || null;
+    const report = a ? {
+      location: a.location, indices: a.indices, hwi: a.hwi, overall: a.overall, overall_score: a.overall_score,
+      scoring_version: a.scoring_version,
+      components: Object.fromEntries(Object.entries(a.components || {}).map(
+        ([k, c]) => [k, { name: c?.name, score: c?.score, value: c?.value, unit: c?.unit }])),
+    } : null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    try {
+      const res = await fetch(`${apiBase}/api/report/live`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...r, index: indexKey || null, report }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) throw new Error(`Live report failed (${res.status}).`);
+      return res.json();
+    } finally { clearTimeout(timer); }
   }
   window.CortexAnalysis = { request, ingest, fetchLiveReport, snapshot: () => ({ ...state }) };
   window.addEventListener('cortex:place-selected', event => request(event.detail));

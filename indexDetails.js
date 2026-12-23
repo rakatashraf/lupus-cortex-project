@@ -92,24 +92,30 @@ function makeDetail(key, name, category, target, codes) {
   };
 }
 
-/* Scoring/HWI v2.0 (2026-12-23): all nine indices, weights sum to 1. */
-const HWI_WEIGHTS = {
+/* Scoring v2.1 (2026-12-23): Overall = all 9 indices; HWI = only the 6
+   wellbeing indices AQHI/UHVI/GEAI/WSII/HAI/SCI (v2.0 weights renormalized
+   over 0.76). Overall and HWI are different aggregates, never set equal. */
+const OVERALL_WEIGHTS = {
   AQHI: 0.18, UHVI: 0.16, GEAI: 0.10, WSII: 0.12,
   TAI: 0.10, HAI: 0.12, CRI: 0.08, SCI: 0.08, DRI: 0.06
 };
+const HWI_WEIGHTS = {
+  AQHI: 0.236842, UHVI: 0.210526, GEAI: 0.131579,
+  WSII: 0.157895, HAI: 0.157895, SCI: 0.105263
+};
 
-function makeHwiDetail() {
-  const codes = Object.keys(HWI_WEIGHTS);
+function makeAggregateDetail(name, weights, formulaName) {
+  const codes = Object.keys(weights);
   return {
-    name: 'Human Wellbeing Index',
+    name,
     category: 'Apex Metric',
     target: 81,
     components: codes.map(code => ({
       name: code,
-      weight: HWI_WEIGHTS[code] * 100,
+      weight: weights[code] * 100,
       unit: 'domain score /100',
       direction: 'Up',
-      calculation: `Renormalized HWI weight: ${HWI_WEIGHTS[code].toFixed(2)}`
+      calculation: `Renormalized ${formulaName} weight: ${weights[code].toFixed(2)}`
     })),
     dataSources: codes.map(code => ({
       satellite: `${code} composite domain index`,
@@ -123,14 +129,14 @@ function makeHwiDetail() {
     technology: {
       algorithm: 'Two-stage hierarchical aggregation with renormalized fixed weights.',
       processing: 'Use available domain-index scores and renormalize the listed HWI weights over that available subset.',
-      fusion: 'Environmental quality, climate resilience, infrastructure accessibility, and social vulnerability are fused through the nine domain indices.',
+      fusion: `Domain indices are fused with renormalized fixed weights (${codes.join(', ')}).`,
       aiModels: ['Component data-quality screening', 'Domain-index aggregation', 'Missing-data-aware weight renormalization']
     },
     formula: {
-      expression: 'HWI = sum(w_k * I_k) / sum(w_k), over available domain indices',
+      expression: `${formulaName} = sum(w_k * I_k) / sum(w_k), over available domain indices`,
       variables: codes.map(code => ({ symbol: code, meaning: `${code} domain-index score` })),
-      weights: codes.map(code => ({ name: code, w: HWI_WEIGHTS[code] })),
-      normalization: 'HWI is not calculated directly from raw observations. Component scores form domain indices first; available domain-index weights are then renormalized before HWI aggregation.'
+      weights: codes.map(code => ({ name: code, w: weights[code] })),
+      normalization: 'Component scores form domain indices first; available domain-index weights are then renormalized before aggregation. Overall uses all 9 indices; HWI uses only AQHI, UHVI, GEAI, WSII, HAI and SCI.'
     }
   };
 }
@@ -145,8 +151,10 @@ const INDEX_DETAILS = {
   CRI: makeDetail('CRI', 'Climate Resilience Index', 'Climate Resilience', 76, ['EXTREME_RAINFALL', 'FLOOD_EXTENT', 'DROUGHT_SPI', 'SOIL_MOISTURE', 'ELEVATION_SLOPE', 'DISASTER_READINESS']),
   SCI: makeDetail('SCI', 'Social / Urban Vulnerability Index', 'Social Vulnerability', 74, ['POP_DENSITY', 'VULNERABLE_AGE_PCT', 'ROAD_DENSITY', 'BUILTUP_PCT', 'NIGHT_LIGHTS', 'CRIT_INFRA_DENSITY', 'GREEN_ACCESS_PCT', 'GREEN_SPACE_PCT', 'TRANSPORT_ACCESS_PCT']),
   DRI: makeDetail('DRI', 'Disaster Readiness Index', 'Disaster Readiness', 76, ['DISASTER_READINESS', 'FLOOD_EXTENT', 'EXTREME_RAINFALL', 'ELEVATION_SLOPE', 'CRIT_INFRA_DENSITY', 'POP_DENSITY', 'AIR_TEMP', 'LST']),
-  HWI: makeHwiDetail()
+  HWI: makeAggregateDetail('Human Wellbeing Index', HWI_WEIGHTS, 'HWI'),
+  OVERALL: makeAggregateDetail('Overall Score', OVERALL_WEIGHTS, 'Overall')
 };
 
 window.INDEX_DETAILS = INDEX_DETAILS;
 window.HWI_WEIGHTS = HWI_WEIGHTS;
+window.OVERALL_WEIGHTS = OVERALL_WEIGHTS;

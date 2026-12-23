@@ -60,16 +60,29 @@ INDEX_DEFS = {
             "target": 76, "components": ["C30a", "C30b", "C29a", "C29b"]},
 }
 
-# HWI weights v2.0 (2026-12-23, Rakat-approved full rescale): all nine
-# indices contribute (TAI/CRI/DRI were zero-weight in v1.0). Weights sum
-# to 1.00; missing indices are renormalized over the available weights.
-# Historical scores change under v2.0 and are not comparable with v1.0.
-HWI_WEIGHTS = {
+# Scoring v2.1 (2026-12-23, Rakat correction): Overall and HWI are
+# DIFFERENT aggregates and must never be set equal by construction.
+#   Overall = weighted mean of ALL NINE indices (v2.0 weights, sum 1.00).
+#   HWI     = weighted mean of ONLY SIX wellbeing indices
+#             (AQHI, UHVI, GEAI, WSII, HAI, SCI); TAI/CRI/DRI excluded.
+# HWI weights are the v2.0 weights of those six renormalized over their
+# sum (0.18+0.16+0.10+0.12+0.12+0.08 = 0.76), so they also sum to 1.00:
+#   AQHI .18/.76, UHVI .16/.76, GEAI .10/.76, WSII .12/.76,
+#   HAI .12/.76, SCI .08/.76.
+# Missing indices renormalize within each aggregate separately, with
+# separate Partial coverage. Historical v2.0 HWI (= old Overall) scores
+# are not comparable with v2.1 HWI.
+OVERALL_WEIGHTS = {
     "AQHI": 0.18, "UHVI": 0.16, "GEAI": 0.10, "WSII": 0.12,
     "TAI": 0.10, "HAI": 0.12, "CRI": 0.08, "SCI": 0.08, "DRI": 0.06,
 }
-HWI_VERSION = "2.0"
-SCORING_VERSION = "2.0"  # component score bands, full [0,100] reachable
+HWI_INDICES = ["AQHI", "UHVI", "GEAI", "WSII", "HAI", "SCI"]
+HWI_WEIGHTS = {
+    "AQHI": 0.236842, "UHVI": 0.210526, "GEAI": 0.131579,
+    "WSII": 0.157895, "HAI": 0.157895, "SCI": 0.105263,
+}
+HWI_VERSION = "2.1"
+SCORING_VERSION = "2.1"  # v2.0 bands; Overall(9) split from HWI(6)
 
 SCORE_LABELS = [
     (81, 100, "Perfect"),
@@ -103,7 +116,10 @@ def report_skeleton() -> dict:
         "components": {},   # canonical_id -> component result
         "indices": {},       # index key -> {score, label, components, method, coverage}
         "hwi": {"score": None, "label": None, "status": None, "version": HWI_VERSION,
-                "method": f"weighted mean of 9 indices v{HWI_VERSION}, missing renormalized"},
+                "method": f"weighted mean of 6 wellbeing indices (AQHI, UHVI, GEAI, WSII, HAI, SCI) v{HWI_VERSION}, missing renormalized"},
+        "overall": {"score": None, "label": None, "status": None, "version": SCORING_VERSION,
+                "method": f"weighted mean of all 9 indices v{SCORING_VERSION}, missing renormalized"},
+        "overall_score": None,
         "scoring_version": SCORING_VERSION,
         "domain": None,
         "analysis": {"summary": None, "findings": [], "risks": []},
@@ -122,7 +138,7 @@ def validate_report(report: dict) -> list[str]:
     if report.get("schema_version") != SCHEMA_VERSION:
         errors.append(f"schema_version must be {SCHEMA_VERSION}")
     required = ["analysis_id", "model_version", "location", "time", "data_quality",
-                "components", "indices", "hwi", "analysis", "history", "forecasts",
+                "components", "indices", "hwi", "overall", "analysis", "history", "forecasts",
                 "warnings", "recommendations", "provenance"]
     for key in required:
         if key not in report:

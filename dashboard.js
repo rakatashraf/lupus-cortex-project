@@ -121,9 +121,17 @@ function renderDashboard(data) {
   const scoreEl = document.getElementById('overallScore');
   const statusEl = document.getElementById('scoreStatus');
   
-  if (scoreEl) scoreEl.textContent = (data.overall_score != null && Number.isFinite(Number(data.overall_score))) ? data.overall_score : '—';
+  // Scoring v2.1: Overall (all 9 indices) is a different aggregate from
+  // HWI (6 wellbeing indices) — never display one as the other.
+  const overall = data.overall && Number.isFinite(Number(data.overall.score)) ? data.overall
+    : (data.overall_score != null && Number.isFinite(Number(data.overall_score)) ? { score: Number(data.overall_score) } : null);
+  if (scoreEl) scoreEl.textContent = overall ? overall.score : '—';
   const coverage = Number(data.data_quality?.coverage_pct ?? data.data_quality?.coverage);
-  if (statusEl) statusEl.textContent = Number.isFinite(coverage) ? `Data coverage: ${coverage}%` : 'Data coverage unavailable';
+  if (statusEl) statusEl.textContent = overall
+    ? ((overall.label || overall.status || statusFromScore(Number(overall.score)))
+      + (overall.is_partial ? ` — Partial, missing ${(overall.missing_indices || []).join(', ') || 'some indices'} (${overall.weight_coverage_pct ?? '—'}% weight)` : '')
+      + ` · all 9 indices${Number.isFinite(coverage) ? ` · Data coverage: ${coverage}%` : ''}`)
+    : (Number.isFinite(coverage) ? `Data coverage: ${coverage}%` : 'Data coverage unavailable');
 
   const hwi = data.hwi && Number.isFinite(Number(data.hwi.score)) ? data.hwi : null;
   const hwiScoreEl = document.getElementById('hwiScore');
@@ -136,9 +144,9 @@ function renderDashboard(data) {
   if (overallCard) {
     overallCard.setAttribute('role', 'button');
     overallCard.setAttribute('tabindex', '0');
-    overallCard.setAttribute('aria-label', 'Open Human Wellbeing Index details');
-    overallCard.onclick = () => openIndexDetail('HWI', hwi);
-    overallCard.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openIndexDetail('HWI', hwi); } };
+    overallCard.setAttribute('aria-label', 'Open Overall Score details (all 9 indices)');
+    overallCard.onclick = () => openIndexDetail('OVERALL', overall);
+    overallCard.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openIndexDetail('OVERALL', overall); } };
   }
   
   // Render indices
@@ -277,13 +285,14 @@ function renderDashboardFromAnalysis(report) {
   }, {});
   if (!Object.keys(indices).length) return renderDashboardUnavailable(false);
   const hwiScore = Number(report.hwi?.score);
-  appState.healthData = { indices, overall_score: Number.isFinite(hwiScore) ? hwiScore : null, location: report.location, timestamp: report.time?.analyzed_at, data_quality: report.data_quality, hwi: Number.isFinite(hwiScore) ? report.hwi : null };
+  const overallScore = Number(report.overall?.score ?? report.overall_score);
+  appState.healthData = { indices, overall_score: Number.isFinite(overallScore) ? overallScore : null, overall: Number.isFinite(overallScore) ? report.overall : null, location: report.location, timestamp: report.time?.analyzed_at, data_quality: report.data_quality, hwi: Number.isFinite(hwiScore) ? report.hwi : null };
   setBackendHistory(report.history);
   selectedTrendKeys = null;
   renderDashboard(appState.healthData);
   currentReport = report;
   renderTrendsSection(report);
-  fetchLiveReportForIndexTabs(report);
+  resetLiveReportForAnalysis(report); // no upfront search: per-index, on tab open
 }
 
 function statusIcon(s) {
@@ -360,6 +369,10 @@ function switchIndexTab(tabId) {
   else if (tabId === 'analysis')    container.innerHTML = renderIndexAnalysisTab();
   else if (tabId === 'planning')    container.innerHTML = renderIndexPlanningTab();
   else if (tabId === 'caseStudy')   container.innerHTML = renderIndexCaseStudyTab();
+  // Live tabs search on demand, only for the index being viewed. The
+  // score-only skeleton renders first (above); sources fill in on return.
+  if (['analysis', 'planning', 'caseStudy', 'suggestions', 'warnings'].includes(tabId))
+    ensureLiveIndex(currentIndexDetail.key);
 }
 
 function componentCondition(score) {
@@ -385,6 +398,29 @@ function renderComponentsTab(d) {
   // objects from every live source, keyed by canonical id.
   const key = currentIndexDetail?.key;
   const report = latestAnalysisReport();
+  if (key === 'HWI' || key === 'OVERALL') {
+    // Aggregate "components" are domain indices (HWI: the 6 wellbeing
+    // indices; Overall: all 9), not C01..C30 registry components. Scores
+    // live in report.indices[code].score / aggregate contributions.
+    const agg = key === 'HWI' ? report?.hwi : report?.overall;
+    const contributions = new Map(
+      [...(agg?.contributions || []), ...(currentIndexDetail?.liveIndex?.contributions || [])]
+        .filter(c => c && c.index).map(c => [c.index, c]));
+    const rows = (d.components || []).map(def => {
+      const code = def.name;
+      const live = report?.indices?.[code] || {};
+      const contrib = contributions.get(code) || {};
+      const rawScore = live.score ?? contrib.score;
+      const score = (rawScore != null && rawScore !== '' && Number.isFinite(Number(rawScore))) ? Number(rawScore) : null;
+      return { ...def, canonicalId: code,
+        name: live.name || contrib.index_name || code, score,
+        calculation: contrib.weighted_contribution != null
+          ? `${def.calculation}; weighted contribution ${contrib.weighted_contribution}`
+          : def.calculation };
+    });
+    if (rows.some(r => r.score != null)) return renderComponentsTable(rows, true);
+    return renderComponentsTable(d.components || [], false);
+  }
   const definedIds = new Set((d.components || []).map(c => c.canonicalId || c.id).filter(Boolean));
   const liveById = new Map();
   const addLive = (rows) => {
@@ -422,8 +458,16 @@ function renderComponentsTab(d) {
     // Keep every defined component visible; ones without a live score show
     // "Data unavailable" instead of disappearing or "awaiting model".
     const mergedIds = new Set(merged.map(c => c.canonicalId));
+    const definedCounts = {};
+    (d.components || []).forEach(def => { const id = def.canonicalId || def.id; if (id) definedCounts[id] = (definedCounts[id] || 0) + 1; });
     const liveComponents = [
-      ...(d.components || []).map(def => merged.find(c => c.canonicalId === (def.canonicalId || def.id)) || { ...def, canonicalId: def.canonicalId || def.id, score: null }),
+      ...(d.components || []).map(def => {
+        const found = merged.find(c => c.canonicalId === (def.canonicalId || def.id));
+        if (!found) return { ...def, canonicalId: def.canonicalId || def.id, score: null };
+        return definedCounts[def.canonicalId || def.id] > 1
+          ? { ...found, name: def.name, unit: def.unit || found.unit, calculation: def.calculation || found.calculation }
+          : found;
+      }),
       ...merged.filter(c => !mergedIds.has(c.canonicalId) || !(d.components || []).some(def => (def.canonicalId || def.id) === c.canonicalId)),
     ];
     if (liveComponents.length) return renderComponentsTable(liveComponents, true);
@@ -492,11 +536,11 @@ function normalizeReportList(value) {
 
 function renderSuggestionsTab() {
   const sec = liveSectionForCurrentIndex();
-  if (liveReportState === 'loading') return liveReportLoadingHtml('Suggestions');
+  if (!sec && liveStateForCurrentIndex() === 'loading') return liveReportLoadingHtml('Suggestions');
   if (sec?.suggestions?.length) return `<h3 class="tab-heading">Suggestions — ${escapeDashboardText(sec.index)}</h3>
     <p class="tab-sub">What to do about ${escapeDashboardText(sec.name || sec.index)} at this place, from this run's analysis and live-searched evidence.</p>
     <ul class="insight-list">${sec.suggestions.map(x => `<li>${escapeDashboardText(x)}</li>`).join('')}</ul>${liveSourcesHtml(sec)}`;
-  if (currentIndexDetail?.key === 'HWI' && liveReportData?.master_plan?.stakeholders?.length)
+  if (['HWI','OVERALL'].includes(currentIndexDetail?.key) && liveReportData?.master_plan?.stakeholders?.length)
     return renderIndexPlanningTab();
   const items = normalizeReportList(latestAnalysisReport()?.recommendations);
   if (!items.length) return '<h3 class="tab-heading">Suggestions</h3><p class="tab-sub">Suggestions appear here after an analysis — open this tab again once the live search finishes.</p>';
@@ -505,7 +549,7 @@ function renderSuggestionsTab() {
 
 function renderWarningsTab() {
   const sec = liveSectionForCurrentIndex();
-  if (liveReportState === 'loading') return liveReportLoadingHtml('Warnings');
+  if (!sec && liveStateForCurrentIndex() === 'loading') return liveReportLoadingHtml('Warnings');
   if (sec) {
     const items = sec.warnings?.length ? sec.warnings
       : [`No specific warning was returned for ${sec.index} in this run. Its score is ${sec.score ?? '—'}/100 (${sec.label || ''}); keep watching the bottleneck${sec.worst ? ' — ' + sec.worst.name + ' at ' + sec.worst.score + '/100' : ''}.`];
@@ -539,25 +583,71 @@ function renderPredictionsTab() {
     </div>`;
 }
 
+function componentPerformance(c) {
+  // Backend shape (model_api_v4._component_result): per-component validation
+  // is NESTED — c.validation (RF) and c.lstm_validation, each
+  // {val_r2, val_mae, val_rmse, val_n, persistence_r2, below_persistence} —
+  // and the served model is c.model_used. There are no flat
+  // c.val_r2 / c.persistence_r2 / c.model fields; reading those rendered
+  // every row "Not returned" even though the model had returned the data.
+  // Flat names are kept only as a fallback for older reports.
+  const rf = (c && typeof c.validation === 'object' && c.validation) || null;
+  const lstm = (c && typeof c.lstm_validation === 'object' && c.lstm_validation) || null;
+  const num = (v) => (v != null && v !== '' && Number.isFinite(Number(v))) ? Number(v) : null;
+  return {
+    rf, lstm,
+    rfR2: num(rf?.val_r2 ?? c?.val_r2 ?? c?.validation_r2 ?? c?.r2_val ?? c?.r2),
+    lstmR2: num(lstm?.val_r2),
+    persistenceR2: num(rf?.persistence_r2 ?? lstm?.persistence_r2 ?? c?.persistence_r2 ?? c?.baseline_r2 ?? c?.persistence),
+    model: c?.model_used || c?.model || c?.algorithm || null,
+  };
+}
+
+function performanceAssessment(c, perf) {
+  const { rf, lstm, rfR2, lstmR2, persistenceR2 } = perf;
+  if (!rf && !lstm) {
+    // Static / extracted / derived components have no trained model, so
+    // there is no validation R² to return — say that, not "Not returned".
+    if (c?.availability === 'measured') return 'Measured value \u2014 no trained model';
+    if (c?.availability === 'derived' || c?.availability === 'proxy') return 'Derived/extracted value \u2014 no trained model';
+    if (c?.availability === 'unavailable') return 'Unavailable in this run';
+    return 'No trained model for this component';
+  }
+  if (rfR2 == null && lstmR2 == null) return 'No validation window \u2014 train-split fit only';
+  if (persistenceR2 == null) return 'Validation R\u00b2 returned; no persistence baseline';
+  const parts = [];
+  if (rfR2 != null) parts.push('RF ' + (rfR2 >= persistenceR2 ? 'above' : 'below') + ' persistence');
+  if (lstmR2 != null) parts.push('LSTM ' + (lstmR2 >= persistenceR2 ? 'above' : 'below') + ' persistence');
+  return parts.join(' \u00b7 ');
+}
+
 function renderPerformanceTab() {
-  const components = latestAnalysisReport()?.components;
+  const report = latestAnalysisReport();
+  const components = report?.components;
   const entries = components && typeof components === 'object' && !Array.isArray(components)
     ? Object.entries(components)
     : (Array.isArray(components) ? components.map(c => [c?.id || c?.name || 'Component', c]) : []);
   if (!entries.length) return '<h3 class="tab-heading">Component Performance</h3><p class="tab-sub">Component performance has not been returned by the model yet. Per-component results appear here after an analysis.</p>';
+  const fmt = (v) => v == null ? '\u2014' : v.toFixed(3);
   const rows = entries.map(([key, c]) => {
-    const val = (v) => Number.isFinite(Number(v)) ? Number(v).toFixed(3) : '—';
-    const valR2 = c?.val_r2 ?? c?.validation_r2 ?? c?.r2_val ?? c?.r2;
-    const persR2 = c?.persistence_r2 ?? c?.baseline_r2 ?? c?.persistence;
-    const model = c?.model || c?.algorithm || '—';
-    const name = c?.name || key;
-    return `<tr><td><strong>${escapeDashboardText(name)}</strong></td><td>${escapeDashboardText(model)}</td><td>${val(valR2)}</td><td>${val(persR2)}</td><td>${Number.isFinite(Number(valR2)) && Number.isFinite(Number(persR2)) ? (Number(valR2) >= Number(persR2) ? 'Above persistence' : 'Below persistence') : 'Not returned'}</td></tr>`;
+    const perf = componentPerformance(c);
+    const name = (c?.id ? c.id + ' \u00b7 ' : '') + (c?.name || key);
+    const modelLabel = { ensemble: 'Ensemble (RF + LSTM)', rf: 'RF', lstm: 'LSTM', 'extracted-value': 'Extracted value' }[perf.model] || perf.model || '\u2014';
+    return `<tr><td><strong>${escapeDashboardText(name)}</strong></td><td>${escapeDashboardText(modelLabel)}</td><td>${fmt(perf.rfR2)}</td><td>${fmt(perf.lstmR2)}</td><td>${fmt(perf.persistenceR2)}</td><td>${escapeDashboardText(performanceAssessment(c, perf))}</td></tr>`;
   }).join('');
+  // Aggregate test evidence, structured in report.model_performance by the
+  // backend (older backends only carry it inside data-quality note text, so
+  // the line is simply omitted then — never hard-coded here).
+  const agg = report?.model_performance;
+  const aggLine = (agg && Number.isFinite(Number(agg.ensemble_r2)))
+    ? `<p class="tab-sub">Aggregate test evidence (${escapeDashboardText(agg.n_validation_components ?? '')} components with validation data, common ${Number(agg.test_rows).toLocaleString('en-US')}-row chronological test set): ensemble R\u00b2 ${fmt(Number(agg.ensemble_r2))} \u00b7 RF ${fmt(Number(agg.rf_r2))} \u00b7 LSTM ${fmt(Number(agg.lstm_r2))} \u00b7 persistence ${fmt(Number(agg.persistence_r2))}. ${escapeDashboardText(agg.framing || '')}</p>`
+    : '';
   return `<h3 class="tab-heading">Component Performance</h3>
-    <p class="tab-sub">Per-component performance exactly as returned by the model. Validation R² is compared with the persistence baseline when both are present; no value is estimated here.</p>
+    <p class="tab-sub">Per-component validation exactly as returned by the model (RF and LSTM branches, each against the persistence baseline \u2014 carrying the last observed value forward). Components with no validation window or no trained model say so; no value is estimated here. RF/ensemble R\u00b2 measures same-day reconstruction of the observed value, not one-day-ahead forecasting skill.</p>
+    ${aggLine}
     <div class="detail-table-wrap">
       <table class="detail-table">
-        <thead><tr><th>Component</th><th>Model</th><th>Validation R²</th><th>Persistence R²</th><th>Assessment</th></tr></thead>
+        <thead><tr><th>Component</th><th>Served model</th><th>RF validation R\u00b2</th><th>LSTM validation R\u00b2</th><th>Persistence R\u00b2</th><th>Assessment</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>`;
@@ -1451,11 +1541,13 @@ function renderCompDetail(comp, report) {
   rows.push('<tr><td>Direction</td><td>' + escapeDashboardText(comp.direction || '—') + '</td></tr>');
   rows.push('<tr><td>Weight in ' + escapeDashboardText(comp.indexKey) + '</td><td>' + (comp.weight == null ? '—' : comp.weight + '%') + '</td></tr>');
   if (comp.perf) {
-    const valR2 = comp.perf.val_r2 ?? comp.perf.validation_r2 ?? comp.perf.r2_val ?? comp.perf.r2;
-    const persR2 = comp.perf.persistence_r2 ?? comp.perf.baseline_r2 ?? comp.perf.persistence;
-    rows.push('<tr><td>Validation R²</td><td>' + (Number.isFinite(Number(valR2)) ? Number(valR2).toFixed(3) : 'Not returned') + '</td></tr>');
-    rows.push('<tr><td>Persistence R²</td><td>' + (Number.isFinite(Number(persR2)) ? Number(persR2).toFixed(3) : 'Not returned') + '</td></tr>');
-    rows.push('<tr><td>Model</td><td>' + escapeDashboardText(comp.perf.model || comp.perf.algorithm || '—') + '</td></tr>');
+    const perf = componentPerformance(comp.perf);
+    const fmtR2 = (v) => v == null ? 'No validation window' : v.toFixed(3);
+    rows.push('<tr><td>RF validation R²</td><td>' + fmtR2(perf.rfR2) + '</td></tr>');
+    rows.push('<tr><td>LSTM validation R²</td><td>' + fmtR2(perf.lstmR2) + '</td></tr>');
+    rows.push('<tr><td>Persistence R²</td><td>' + (perf.persistenceR2 == null ? '—' : perf.persistenceR2.toFixed(3)) + '</td></tr>');
+    rows.push('<tr><td>Assessment</td><td>' + escapeDashboardText(performanceAssessment(comp.perf, perf)) + '</td></tr>');
+    rows.push('<tr><td>Model</td><td>' + escapeDashboardText(perf.model || '—') + '</td></tr>');
   }
   const fc = findCompForecast(report, comp);
   if (fc) rows.push('<tr><td>Forecast</td><td>' + escapeDashboardText(fc) + '</td></tr>');
@@ -2040,23 +2132,98 @@ async function handleCoordsApply() {
  * summary + stakeholder master plan. Nothing is rendered on the
  * dashboard itself, and no JSON is shown to the user. The report is
  * searched fresh on every analysis and held only in memory. */
+/* Perf (2026-12-23): previously one upfront fetch searched all 9 indices
+ * (+9 case studies + plan) before any tab could render (~25 s). Now the
+ * score-only skeleton below renders instantly from the model report the
+ * browser already holds, and each index searches live only when one of
+ * its live tabs is first opened this run (backend only_index mode,
+ * providers raced in parallel). Nothing is cached across analyses: a new
+ * analysis resets every key to idle, so re-opening a tab searches again. */
 let liveReportSeq = 0;
-let liveReportData = null;
-let liveReportState = 'idle'; // idle | loading | ready | error
-let liveReportError = '';
+let liveReportData = null;   // merged skeleton + fetched sections/cases/plan
+let liveKeyState = {};       // index key|'HWI' -> idle|loading|ready|error
+let liveKeyError = {};
 
-async function fetchLiveReportForIndexTabs(report) {
-  const seq = ++liveReportSeq;
-  liveReportState = 'loading'; liveReportData = null; liveReportError = '';
+function liveSkeletonSection(key, idx, place) {
+  const detail = idx?.detail || {};
+  const scored = (detail.components || []).filter(c => c && c.score != null)
+    .slice().sort((a, b) => a.score - b.score);
+  const worst = scored[0] || null, best = scored[scored.length - 1] || null;
+  const label = idx?.label || idx?.status || 'Unavailable';
+  let narrative = `${key} at ${place} scores ${idx?.score ?? '—'}/100 (${label}).`;
+  if (best && worst && best !== worst)
+    narrative += ` The strongest component is ${best.name} (${best.score}/100); the bottleneck is ${worst.name} (${worst.score}/100), so improvement effort belongs there first.`;
+  return {
+    index: key, name: idx?.name, score: idx?.score, label,
+    components: scored, best, worst, narrative,
+    warnings: (detail.warnings || []).map(w => w?.message).filter(Boolean),
+    suggestions: Object.values(detail.interventions || {}).flat().filter(Boolean).slice(0, 4),
+    search: null, skeleton: true,
+  };
+}
+
+function resetLiveReportForAnalysis(report) {
+  liveReportSeq += 1;
+  liveKeyState = {}; liveKeyError = {};
   document.getElementById('liveReportSection')?.remove(); // old dashboard block
+  const place = report?.location?.name || 'the selected place';
+  const sections = Object.entries(report?.indices || {})
+    .filter(([, v]) => v && Number.isFinite(Number(v.score)))
+    .map(([k, v]) => liveSkeletonSection(k, v, place));
+  const ranked = sections.slice().sort((a, b) => a.score - b.score);
+  const weakest = ranked.slice(0, 3), strongest = ranked.slice(-3);
+  const hwi = report?.hwi || {};
+  const stakeholders = [['Government authorities', 'Short-term (0-12 months)'],
+    ['Government authorities', 'Long-term (1-5+ years)'],
+    ['Industries & operators', 'Short-term (0-12 months)'],
+    ['Industries & operators', 'Long-term (1-5+ years)'],
+    ['Individuals & citizens', 'Short-term (0-12 months)'],
+    ['Individuals & citizens', 'Long-term (1-5+ years)']].map(([who, horizon], i) => {
+      const f = weakest.length ? weakest[i % weakest.length] : null;
+      return { stakeholder: who, horizon,
+        what: f ? `Address ${f.index} (${f.score}/100), bottleneck ${f.worst?.name || ''}` : 'Maintain current performance',
+        how: f?.suggestions?.[0] || 'See index-wise suggestions and cited live sources.' };
+    });
+  liveReportData = {
+    place, hwi: { score: hwi.score, label: hwi.label,
+      weight_coverage_pct: hwi.weight_coverage_pct, missing_indices: hwi.missing_indices },
+    overall: { score: report?.overall?.score ?? report?.overall_score, label: report?.overall?.label,
+      weight_coverage_pct: report?.overall?.weight_coverage_pct, missing_indices: report?.overall?.missing_indices },
+    summary: `${place} scores Overall ${report?.overall?.score ?? report?.overall_score ?? '—'}/100 (all 9 indices) and HWI ${hwi.score ?? '—'}/100 (${hwi.label || ''}, 6 wellbeing indices). Weakest: ${weakest.map(x => `${x.index} ${x.score}`).join(', ')}. Strongest: ${strongest.map(x => `${x.index} ${x.score}`).join(', ')}. Every external claim below was searched live for this run and cited; re-running searches again and may surface different sources.`,
+    index_by_index: sections, global_case_studies: [],
+    master_plan: { stakeholders, search: null },
+    method: 'Randomised live web search per index, on demand when its tab opens; nothing cached.',
+  };
   refreshOpenIndexTab();
+}
+
+function liveStateForCurrentIndex() {
+  return liveKeyState[currentIndexDetail?.key] || 'idle';
+}
+
+async function ensureLiveIndex(key) {
+  if (!key || !liveReportData) return;
+  if (liveKeyState[key] === 'loading' || liveKeyState[key] === 'ready') return;
+  const seq = liveReportSeq;
+  liveKeyState[key] = 'loading'; liveKeyError[key] = '';
   try {
-    const live = await window.CortexAnalysis.fetchLiveReport();
-    if (seq !== liveReportSeq) return;
-    liveReportData = live; liveReportState = 'ready';
+    const live = await window.CortexAnalysis.fetchLiveReport(key);
+    if (seq !== liveReportSeq) return; // superseded by a newer analysis
+    for (const sec of live.index_by_index || []) {
+      const i = liveReportData.index_by_index.findIndex(x => x.index === sec.index);
+      if (i >= 0) liveReportData.index_by_index[i] = sec; else liveReportData.index_by_index.push(sec);
+    }
+    for (const cs of live.global_case_studies || []) {
+      const i = liveReportData.global_case_studies.findIndex(x => x.index === cs.index);
+      if (i >= 0) liveReportData.global_case_studies[i] = cs; else liveReportData.global_case_studies.push(cs);
+    }
+    if (live.master_plan) liveReportData.master_plan = live.master_plan;
+    if (live.summary) liveReportData.summary = live.summary;
+    if (live.method) liveReportData.method = live.method;
+    liveKeyState[key] = 'ready';
   } catch (e) {
     if (seq !== liveReportSeq) return;
-    liveReportState = 'error'; liveReportError = e.message;
+    liveKeyState[key] = 'error'; liveKeyError[key] = e.message;
   }
   refreshOpenIndexTab();
 }
@@ -2083,7 +2250,7 @@ function ensureIndexReportTabs() {
 
 function liveSectionForCurrentIndex() {
   const key = currentIndexDetail?.key;
-  if (!key || key === 'HWI' || !liveReportData) return null;
+  if (!key || key === 'HWI' || key === 'OVERALL' || !liveReportData) return null;
   return (liveReportData.index_by_index || []).find(s => s.index === key) || null;
 }
 function liveCaseForCurrentIndex() {
@@ -2092,14 +2259,20 @@ function liveCaseForCurrentIndex() {
   return (liveReportData.global_case_studies || []).find(c => c.index === key) || null;
 }
 function liveReportLoadingHtml(title) {
-  if (liveReportState === 'error')
-    return `<h3 class="tab-heading">${title}</h3><p class="tab-sub">The live search could not be completed (${escapeDashboardText(liveReportError)}). Scores are unaffected — re-run the analysis and this tab will search the internet again, fresh.</p>`;
+  if (liveStateForCurrentIndex() === 'error')
+    return `<h3 class="tab-heading">${title}</h3><p class="tab-sub">The live search could not be completed (${escapeDashboardText(liveKeyError[currentIndexDetail?.key] || '')}). Scores are unaffected — re-run the analysis and this tab will search the internet again, fresh.</p>`;
   return `<h3 class="tab-heading">${title}</h3><p class="tab-sub">Searching the internet live for this place and these scores — fresh sources every run, nothing cached. This tab fills in as soon as the search returns…</p>`;
 }
 function liveSourcesHtml(sec) {
   const esc = escapeDashboardText;
   const results = sec?.search?.results || [];
-  if (!results.length) return '<p class="tab-sub">No live source returned for this index in this run; nothing has been invented to fill the gap.</p>';
+  if (!results.length) {
+    if (liveStateForCurrentIndex() === 'loading' || liveStateForCurrentIndex() === 'idle')
+      return '<p class="tab-sub">Searching the internet live for this index — fresh sources every run, nothing cached. Evidence and sources fill in here in a few seconds…</p>';
+    if (liveStateForCurrentIndex() === 'error')
+      return `<p class="tab-sub">The live search could not be completed (${escapeDashboardText(liveKeyError[currentIndexDetail?.key] || '')}); the score-based content above stands. Re-run the analysis to search again.</p>`;
+    return '<p class="tab-sub">No live source returned for this index in this run; nothing has been invented to fill the gap.</p>';
+  }
   return `<h4 class="sub-heading">Sources searched live for this run</h4>
     <p class="tab-sub">Query: “${esc(sec.search.query || '')}”</p>
     <ul class="insight-list">${results.map(r => `<li><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)})</li>`).join('')}</ul>`;
@@ -2107,15 +2280,15 @@ function liveSourcesHtml(sec) {
 
 function renderIndexAnalysisTab() {
   const key = currentIndexDetail?.key;
-  if (liveReportState === 'loading' || liveReportState === 'error') return liveReportLoadingHtml('Analysis Report');
+  if (!liveReportData && liveStateForCurrentIndex() !== 'idle') return liveReportLoadingHtml('Analysis Report');
   if (!liveReportData) return '<h3 class="tab-heading">Analysis Report</h3><p class="tab-sub">Run an analysis first — this tab then writes the natural-language report for this index from a fresh live internet search.</p>';
   const esc = escapeDashboardText;
-  if (key === 'HWI') {
-    const h = liveReportData.hwi || {};
+  if (key === 'HWI' || key === 'OVERALL') {
+    const h = (key === 'HWI' ? liveReportData.hwi : liveReportData.overall) || {};
     const ranked = [...(liveReportData.index_by_index || [])].filter(s => s.score != null).sort((a, b) => a.score - b.score);
-    return `<h3 class="tab-heading">Overall Analysis — Human Wellbeing Index</h3>
+    return `<h3 class="tab-heading">${key === 'HWI' ? 'Human Wellbeing Index Analysis (6 wellbeing indices)' : 'Overall Analysis (all 9 indices)'}</h3>
       <p>${esc(liveReportData.summary)}</p>
-      <p>The overall score is <strong>${h.score ?? '—'}/100 (${esc(h.label || '')})</strong>${h.weight_coverage_pct != null ? `, calculated from ${h.weight_coverage_pct}% of the index weight${h.missing_indices?.length ? ' — ' + h.missing_indices.join(', ') + ' unavailable and excluded, with the remaining weights renormalised' : ''}` : ''}.</p>
+      <p>The ${key === 'HWI' ? 'HWI' : 'overall'} score is <strong>${h.score ?? '—'}/100 (${esc(h.label || '')})</strong>${h.weight_coverage_pct != null ? `, calculated from ${h.weight_coverage_pct}% of the index weight${h.missing_indices?.length ? ' — ' + h.missing_indices.join(', ') + ' unavailable and excluded, with the remaining weights renormalised' : ''}` : ''}.</p>
       ${ranked.length ? `<p>Attention belongs first to ${ranked.slice(0, 3).map(s => `<strong>${esc(s.index)}</strong> (${s.score}/100)`).join(', ')}; the strongest ground is ${ranked.slice(-3).map(s => `<strong>${esc(s.index)}</strong> (${s.score}/100)`).join(', ')}. Open each index tab for its own analysis, warnings, suggestions, planning and case study.</p>` : ''}
       <p class="tab-sub">${esc(liveReportData.method)}</p>`;
   }
@@ -2131,10 +2304,10 @@ function renderIndexAnalysisTab() {
 
 function renderIndexPlanningTab() {
   const key = currentIndexDetail?.key;
-  if (liveReportState === 'loading' || liveReportState === 'error') return liveReportLoadingHtml('Planning');
+  if (!liveReportData && liveStateForCurrentIndex() !== 'idle') return liveReportLoadingHtml('Planning');
   if (!liveReportData) return '<h3 class="tab-heading">Planning</h3><p class="tab-sub">Run an analysis first — planning for this index is written from that run\'s scores and a fresh live search.</p>';
   const esc = escapeDashboardText;
-  if (key === 'HWI') {
+  if (key === 'HWI' || key === 'OVERALL') {
     const rows = (liveReportData.master_plan?.stakeholders || []).map(r =>
       `<tr><td>${esc(r.stakeholder)}</td><td>${esc(r.horizon)}</td><td>${esc(r.what)}</td><td>${esc(r.how)}</td></tr>`).join('');
     const src = liveReportData.master_plan?.search?.results || [];
@@ -2143,7 +2316,8 @@ function renderIndexPlanningTab() {
       <div class="detail-table-wrap"><table class="detail-table">
         <thead><tr><th>Stakeholder</th><th>Horizon</th><th>What to do</th><th>How</th></tr></thead>
         <tbody>${rows}</tbody></table></div>
-      ${src.length ? `<h4 class="sub-heading">Sources searched live for this run</h4><ul class="insight-list">${src.map(r => `<li><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)})</li>`).join('')}</ul>` : ''}`;
+      ${src.length ? `<h4 class="sub-heading">Sources searched live for this run</h4><ul class="insight-list">${src.map(r => `<li><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)})</li>`).join('')}</ul>`
+        : '<p class="tab-sub">Searching the internet live for this plan — sources fill in here in a few seconds…</p>'}`;
   }
   const sec = liveSectionForCurrentIndex();
   const cs = liveCaseForCurrentIndex();
@@ -2162,17 +2336,21 @@ function renderIndexPlanningTab() {
 
 function renderIndexCaseStudyTab() {
   const key = currentIndexDetail?.key;
-  if (liveReportState === 'loading' || liveReportState === 'error') return liveReportLoadingHtml('Case Study');
+  if (!liveReportData && liveStateForCurrentIndex() !== 'idle') return liveReportLoadingHtml('Case Study');
   if (!liveReportData) return '<h3 class="tab-heading">Case Study</h3><p class="tab-sub">Run an analysis first — a global case study matched to this index is searched live at that moment.</p>';
   const esc = escapeDashboardText;
-  if (key === 'HWI') {
+  if (key === 'HWI' || key === 'OVERALL') {
     const cases = liveReportData.global_case_studies || [];
     return `<h3 class="tab-heading">Global Case Studies — Overview</h3>
-      <p>One live-searched case study was matched to each index in this run. Open an index tab's Case Study for the full story.</p>
+      <p>Each index's case study is searched live when you open that index's Case Study tab — fresh every run, nothing cached.${cases.length ? ' Matched so far this run:' : ''}</p>
       <ul class="insight-list">${cases.map(c => `<li><strong>${esc(c.index)}</strong>${c.matched_bottleneck ? ' (' + esc(c.matched_bottleneck) + ')' : ''}: ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a> (${esc(c.provider)})` : esc(c.note || 'No live source this run.')}</li>`).join('')}</ul>`;
   }
   const c = liveCaseForCurrentIndex();
-  if (!c) return '<h3 class="tab-heading">Case Study</h3><p class="tab-sub">No case study was matched to this index in the latest run. Re-run the analysis to search again.</p>';
+  if (!c) {
+    const sec = liveSectionForCurrentIndex();
+    if (liveStateForCurrentIndex() === 'error') return liveReportLoadingHtml('Case Study');
+    return `<h3 class="tab-heading">Case Study — ${esc(key)}</h3><p class="tab-sub">Searching the internet live for a global case study matched to this index${sec?.worst ? ` and its bottleneck, ${esc(sec.worst.name)} (${sec.worst.score}/100)` : ''} — fresh every run, nothing cached. It fills in here in a few seconds…</p>`;
+  }
   if (!c.url) return `<h3 class="tab-heading">Case Study — ${esc(c.index)}</h3><p>${esc(c.note || 'No relevant live source returned this run; no case study invented.')}</p>`;
   return `<h3 class="tab-heading">Case Study — ${esc(c.index)}${c.matched_bottleneck ? ' · ' + esc(c.matched_bottleneck) : ''}</h3>
     <p><strong>${esc(c.title)}</strong> — found by live search for this run and matched to this index's bottleneck.</p>

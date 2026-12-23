@@ -19,3 +19,24 @@ Rakat-approved full rescale. Historical v1.0 scores are NOT comparable.
   `domain.in_study_area=false` + warning: unvalidated extrapolation,
   spatial transfer untested. Bangladesh static values serve in-domain only.
 - API: `scoring_version`, `hwi.version/status/weights`, `domain` in report.
+
+## Scoring v2.1 (2026-12-23) — Overall (9) split from HWI (6)
+
+Rakat correction: Overall and HWI are different aggregates, never equal
+by construction (v2.0 wrongly set Overall = HWI over all nine).
+
+- **Overall Score** = weighted mean of ALL NINE indices, v2.0 weights
+  (AQHI .18, UHVI .16, GEAI .10, WSII .12, TAI .10, HAI .12, CRI .08,
+  SCI .08, DRI .06; sum 1.00).
+- **HWI** = weighted mean of ONLY the SIX wellbeing indices AQHI, UHVI,
+  GEAI, WSII, HAI, SCI. Weights are their v2.0 weights renormalized over
+  0.76: AQHI .236842, UHVI .210526, GEAI .131579, WSII .157895,
+  HAI .157895, SCI .105263 (sum 1.00). TAI/CRI/DRI never enter HWI.
+- Missing indices renormalize within each aggregate separately; Partial
+  label + weight coverage reported separately for Overall (of 9) and
+  HWI (of 6). Missing TAI/CRI/DRI moves Overall only; missing HAI moves
+  both.
+- API: `overall_score`, `overall{score,label,weights,contributions,
+  weight_coverage_pct,missing_indices}`, `hwi{...}` (6 weights),
+  `scoring_version`/`hwi.version` = "2.1". v2.0 HWI values equal the old
+  Overall and are not comparable with v2.1 HWI.

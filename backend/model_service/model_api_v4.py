@@ -83,9 +83,9 @@ from pydantic import BaseModel, field_validator
 
 from report_schema_v3 import (
     SCHEMA_VERSION, CANONICAL_COMPONENTS, INDICES, INDEX_DEFS,
-    HWI_WEIGHTS, HWI_VERSION, SCORING_VERSION, score_label, report_skeleton, validate_report,
+    HWI_WEIGHTS, OVERALL_WEIGHTS, HWI_VERSION, SCORING_VERSION, score_label, report_skeleton, validate_report,
 )
-from index_detail import build_index_detail, build_hwi_detail
+from index_detail import build_index_detail, build_hwi_detail, build_overall_detail
 
 BASE = Path(os.environ.get("LUPUS_V4_BASE", ".") or ".")
 MODELS_DIR = Path(os.environ.get("LUPUS_V4_MODELS_DIR") or (BASE / "models"))
@@ -97,8 +97,28 @@ REF_PATH = Path(os.environ.get("LUPUS_REF_CSV") or
 LOG_DIR = Path(os.environ.get("LUPUS_V4_LOG_DIR") or (BASE / "logs"))
 
 MODEL_VERSION = ("rf+lstm+ensemble v4 mac "
+
                  "(RF 18/18, LSTM 18/18, ensemble frozen §13: "
                  "11 val-fitted weights + 7 equal-weight defaults)")
+
+# Aggregate model-performance evidence (§14b): common chronological test set,
+# 11 components with validation data. RF/ensemble figures are same-day
+# reconstruction, NOT one-day-ahead forecasting (leakage audit 2026-12-13);
+# LSTM/persistence are the clean one-day-ahead comparison. The 7
+# no-validation components (C08, C11, C18, C19, C20, C28, C30a) have no
+# ensemble test score and use the 0.5/0.5 equal-weight default.
+MODEL_PERFORMANCE = {
+    "ensemble_r2": 0.978,
+    "rf_r2": 0.973,
+    "lstm_r2": 0.975,
+    "persistence_r2": 0.975,
+    "test_rows": 182952,
+    "n_validation_components": 11,
+    "n_no_validation_components": 7,
+    "framing": ("RF/ensemble R\u00b2 is same-day reconstruction of the observed "
+                "value, not one-day-ahead forecasting; LSTM and persistence "
+                "are the clean one-day-ahead comparison."),
+}
 N_FEATURES = 18
 
 # LSTM serving: features in exact training order (lstm.py LSTM_FEATURES),
@@ -1234,42 +1254,46 @@ def _build_report(lat: float, lon: float, name: str, date: str,
         }
     report["indices"] = indices
 
-    # HWI with full detail (same partial-coverage logic as v3).
-    wsum, wtot = 0.0, 0.0
-    total_weight = sum(HWI_WEIGHTS.values())
-    available_indices = []
-    missing_indices = []
-    for ikey, w in HWI_WEIGHTS.items():
-        s = indices[ikey]["score"]
-        if s is not None:
-            wsum += w * s
-            wtot += w
-            available_indices.append(ikey)
+    # Scoring v2.1: Overall (all 9 indices) and HWI (only the 6 wellbeing
+    # indices AQHI/UHVI/GEAI/WSII/HAI/SCI) are separate aggregates with
+    # separate renormalisation and Partial coverage. Never set equal.
+    def _aggregate(weights, builder, partial_name):
+        wsum = wtot = 0.0
+        available, missing = [], []
+        for ikey, w in weights.items():
+            s = indices[ikey]["score"]
+            if s is not None:
+                wsum += w * s; wtot += w; available.append(ikey)
+            else:
+                missing.append(ikey)
+        score = round(wsum / wtot, 1) if wtot else None
+        total = sum(weights.values())
+        cov = round(100 * wtot / total, 1) if total else 0
+        if score is not None and cov < 100:
+            label = f"Partial {partial_name} ({cov}% weight coverage)"
+        elif score is not None:
+            label = score_label(score)
         else:
-            missing_indices.append(ikey)
-    hwi = round(wsum / wtot, 1) if wtot else None
-    coverage_pct = round(100 * wtot / total_weight, 1) if total_weight else 0
-    if hwi is not None and coverage_pct < 100:
-        hwi_label = f"Partial HWI ({coverage_pct}% weight coverage)"
-    elif hwi is not None:
-        hwi_label = score_label(hwi)
-    else:
-        hwi_label = "Unavailable"
-    try:
-        hwi_detail = build_hwi_detail(hwi, hwi_label, indices, HWI_WEIGHTS)
-    except Exception as e:  # noqa: BLE001 - HWI score itself already computed
-        hwi_detail = {"score": hwi, "label": hwi_label,
-                      "error": f"HWI detail failed ({type(e).__name__}: {e})"}
-    hwi_detail.setdefault("score", hwi)
-    hwi_detail.setdefault("label", hwi_label)
-    hwi_detail["weight_coverage_pct"] = coverage_pct
-    hwi_detail["available_indices"] = available_indices
-    hwi_detail["missing_indices"] = missing_indices
-    hwi_detail["is_partial"] = coverage_pct < 100
-    hwi_detail["status"] = hwi_label
-    hwi_detail["version"] = HWI_VERSION
-    hwi_detail["weights"] = dict(HWI_WEIGHTS)
+            label = "Unavailable"
+        try:
+            detail = builder(score, label, indices, weights)
+        except Exception as e:  # noqa: BLE001 - score itself already computed
+            detail = {"score": score, "label": label,
+                      "error": f"{partial_name} detail failed ({type(e).__name__}: {e})"}
+        detail.setdefault("score", score)
+        detail.setdefault("label", label)
+        detail.update({"weight_coverage_pct": cov, "available_indices": available,
+                       "missing_indices": missing, "is_partial": cov < 100,
+                       "status": label, "version": HWI_VERSION,
+                       "weights": dict(weights)})
+        return score, label, detail
+
+    hwi, hwi_label, hwi_detail = _aggregate(HWI_WEIGHTS, build_hwi_detail, "HWI")
     report["hwi"] = hwi_detail
+    overall, overall_label, overall_detail = _aggregate(
+        OVERALL_WEIGHTS, build_overall_detail, "Overall")
+    report["overall"] = overall_detail
+    report["overall_score"] = overall
 
     # Warnings aggregated from index details (naming specific components).
     warnings = []
@@ -1314,7 +1338,7 @@ def _build_report(lat: float, lon: float, name: str, date: str,
     report["index_predictions"] = {k: v.get("prediction") for k, v in index_details.items()}
 
     report["analysis"] = {
-        "summary": f"HWI {hwi} ({hwi_label}) at {name}. "
+        "summary": f"Overall {overall} ({overall_label}), HWI {hwi} ({hwi_label}) at {name}. "
                    f"{n_avail}/{len(CANONICAL_COMPONENTS)} canonical components scored. "
                    f"{len(warnings)} warning(s).",
         "findings": [f"{c['name']}: {c['label']} (score {c['score']})"
@@ -1345,6 +1369,11 @@ def _build_report(lat: float, lon: float, name: str, date: str,
         artifacts["master_size_bytes"] = master["size_bytes"]
     if master.get("sha256_prefix"):
         artifacts["master_sha256_prefix"] = master["sha256_prefix"]
+    # Structured aggregate performance for the dashboard Performance tab.
+    # Same numbers as the docstring / data-quality notes / provenance
+    # limitations above, in machine-readable form (the tab previously had
+    # only note text to read, so it could not render the aggregate).
+    report["model_performance"] = dict(MODEL_PERFORMANCE)
     report["provenance"] = {
         "model_artifacts": artifacts,
         "data_sources": ["master 2015–2025 (30 components)",
@@ -1412,6 +1441,12 @@ def _degraded_report(lat: float, lon: float, name: str, date: str,
                      "weight_coverage_pct": 0, "available_indices": [],
                      "missing_indices": list(HWI_WEIGHTS),
                      "is_partial": True}
+    report["overall"] = {"score": None, "label": "Unavailable",
+                         "method": report["overall"].get("method"),
+                         "weight_coverage_pct": 0, "available_indices": [],
+                         "missing_indices": list(OVERALL_WEIGHTS),
+                         "is_partial": True}
+    report["overall_score"] = None
     report["data_quality"] = {
         "coverage_pct": 0.0, "n_components_available": 0,
         "n_components_total": len(CANONICAL_COMPONENTS),
@@ -1424,6 +1459,7 @@ def _degraded_report(lat: float, lon: float, name: str, date: str,
     report["forecasts"] = {"horizon": "next 7 days (short-term only)",
                            "values": [], "uncertainty": "not calibrated",
                            "note": note}
+    report["model_performance"] = dict(MODEL_PERFORMANCE)
     report["provenance"] = {"model_artifacts": {},
                             "data_sources": [],
                             "limitations": [note]}
@@ -1589,18 +1625,37 @@ def analyze(req: AnalyzeRequest):
     return report
 
 
+class LiveReportRequest(AnalyzeRequest):
+    # Perf: index='AQHI'|'HWI'|... searches only that tab's sources on
+    # demand; report=the /api/analyze report the client already holds, so
+    # narrating it does not re-run the model. Both optional: omitted =
+    # full report, model re-run (old behaviour).
+    index: str | None = None
+    report: dict | None = None
+
+
 @app.post("/api/report/live")
-def live_report(req: AnalyzeRequest):
-    """Fresh natural-language report: model scores + randomised live
-    web search per index (nothing cached/canned). See live_report.py."""
-    from live_report import build_live_report
-    date = req.date or "2025-12-15"
+def live_report(req: LiveReportRequest):
+    """Fresh natural-language report: model scores + randomised live web
+    search (nothing cached/canned). See live_report.py. Per-index when
+    req.index is given — the dashboard's on-demand tab path."""
+    from live_report import build_live_report, INDEX_TOPICS
+    if req.index is not None and req.index != "HWI" and req.index not in INDEX_TOPICS:
+        raise HTTPException(status_code=422, detail=f"unknown index {req.index!r}")
+    report = req.report if (isinstance(req.report, dict)
+                            and isinstance(req.report.get("indices"), dict)
+                            and req.report["indices"]) else None
+    if report is None:
+        date = req.date or "2025-12-15"
+        try:
+            report = _build_report(req.lat, req.lon, req.name, date,
+                                   extracted_values=req.extracted_values)
+        except Exception as e:
+            report = _degraded_report(req.lat, req.lon, req.name, date, e)
     try:
-        report = _build_report(req.lat, req.lon, req.name, date,
-                               extracted_values=req.extracted_values)
-    except Exception as e:
-        report = _degraded_report(req.lat, req.lon, req.name, date, e)
-    return build_live_report(report)
+        return build_live_report(report, only_index=req.index)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @app.post("/api/dashboard")

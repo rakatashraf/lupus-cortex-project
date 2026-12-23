@@ -196,12 +196,16 @@
 
   var STORAGE_KEY = 'lupus_cortex_api_keys';
   var TRAINING_WINDOW_END = '2025-12-31';
-  var EARLIEST_DATE = '2015-01-01';
+  /* Informational only (training/data window start). NOT a floor:
+   * any historical start date is allowed; pre-window ranges simply
+   * rely on the labelled fallback / most-recent-available legs. */
+  var TRAINING_WINDOW_START = '2015-01-01';
 
   /* ------------------------------------------------------------------ */
   /* 3. State                                                            */
   /* ------------------------------------------------------------------ */
   var bound = false;
+  var customDatesEdited = false; /* user typed/picked start/end: typed values win over the Today preset */
   var extracting = false;
   var pendingExtractAfterKeys = false;
   var lastBundle = null;
@@ -232,7 +236,51 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[ch];
     });
   }
-  function todayISO() { return new Date().toISOString().slice(0, 10); }
+  /* Local calendar date, not UTC: toISOString() is UTC, so in Dhaka
+   * (UTC+6) "today" stayed yesterday until 06:00 and the current
+   * local date was rejected/clamped as a future date. */
+  function todayISO(now) {
+    var d = now || new Date();
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  /* Pure: strict YYYY-MM-DD and a real calendar date (2023-02-30 and
+   * 2023-13-01 are rejected; any historical year is accepted). */
+  function isISODate(value) {
+    if (typeof value !== 'string') return false;
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]);
+    if (mo < 1 || mo > 12 || da < 1 || da > 31) return false;
+    var d = new Date(Date.UTC(y, mo - 1, da));
+    return d.getUTCFullYear() === y && d.getUTCMonth() === mo - 1 && d.getUTCDate() === da;
+  }
+  /* Pure date-range validation — the ONLY rules are:
+   *   - both dates present and real calendar dates,
+   *   - start <= end (a single day, start == end, is allowed),
+   *   - end not in the future (clamped to today, with a notice).
+   * Any historical start is allowed; there is no earliest-date floor.
+   * Returns { ok, start, end, errors:[], notices:[] } where end is
+   * the clamped value when clamping applied. */
+  function normalizeDateRange(start, end, today) {
+    var t = isISODate(today) ? today : todayISO();
+    var s = typeof start === 'string' ? start.trim() : '';
+    var e = typeof end === 'string' ? end.trim() : '';
+    var errors = [], notices = [];
+    if (!s || !e) {
+      errors.push('Choose a date range (start and end date).');
+      return { ok: false, start: s, end: e, errors: errors, notices: notices };
+    }
+    if (!isISODate(s)) errors.push('Start date "' + s + '" is not a valid date (use YYYY-MM-DD).');
+    if (!isISODate(e)) errors.push('End date "' + e + '" is not a valid date (use YYYY-MM-DD).');
+    if (errors.length) return { ok: false, start: s, end: e, errors: errors, notices: notices };
+    if (e > t) {
+      notices.push('End date ' + e + ' is in the future — clamped to today (' + t + ').');
+      e = t;
+    }
+    if (s > e) errors.push('The start date (' + s + ') must be on or before the end date (' + e + ').');
+    return { ok: !errors.length, start: s, end: e, errors: errors, notices: notices };
+  }
   function trained(id) { return TRAINED_IDS.indexOf(id) !== -1; }
   function componentById(id) {
     for (var i = 0; i < LUPUS_COMPONENTS.length; i++) {
@@ -722,24 +770,112 @@
       el.textContent = 'Point: ' + area.name + ' (' + area.lat.toFixed(4) + ', ' + area.lng.toFixed(4) + ').';
     }
   }
-  function getDates() {
+  function getDates(applyClamp) {
     var today = todayISO();
-    var rangeMode = $('lxDateRange') && $('lxDateRange').checked;
-    if (!rangeMode) return { mode: 'today', start: today, end: today, beyondTraining: today > TRAINING_WINDOW_END };
-    var start = ($('lxDateStart') && $('lxDateStart').value) || '';
-    var end = ($('lxDateEnd') && $('lxDateEnd').value) || '';
-    return { mode: 'range', start: start, end: end, beyondTraining: end > TRAINING_WINDOW_END };
+    var rangeRadio = $('lxDateRange');
+    var startEl = $('lxDateStart'), endEl = $('lxDateEnd');
+    var typedStart = (startEl && startEl.value) || '';
+    var typedEnd = (endEl && endEl.value) || '';
+    /* Typed/picked values always win: once the user edits either
+     * field the range is custom, even if the Today preset radio is
+     * still the checked one in the markup (the old code silently
+     * discarded typed dates and extracted today/today). The Today
+     * preset applies only when the user explicitly selects it after
+     * editing (which clears customDatesEdited) or never edited. */
+    var rangeMode = !!(rangeRadio && rangeRadio.checked) || customDatesEdited;
+    if (!rangeMode) {
+      return { mode: 'today', start: today, end: today, beyondTraining: today > TRAINING_WINDOW_END, errors: [], notices: [] };
+    }
+    var norm = normalizeDateRange(typedStart, typedEnd, today);
+    /* Show the clamp in the field itself so what is extracted is
+     * exactly what the user sees. */
+    if (applyClamp !== false && norm.ok && endEl && typedEnd && norm.end !== typedEnd) endEl.value = norm.end;
+    return {
+      mode: 'range', start: norm.start, end: norm.end,
+      beyondTraining: norm.end > TRAINING_WINDOW_END,
+      beforeTraining: !!norm.start && norm.start < TRAINING_WINDOW_START,
+      errors: norm.errors, notices: norm.notices
+    };
   }
   function validateInputs(area, dates) {
     var errors = [];
     if (!area) errors.push('Choose an area first (place name, coordinates, or bounding box).');
-    if (!dates.start || !dates.end) errors.push('Choose a date range (start and end date).');
-    else if (dates.start < EARLIEST_DATE || dates.end > todayISO()) {
-      errors.push('Dates must be between ' + EARLIEST_DATE + ' and today.');
-    } else if (dates.start > dates.end) {
-      errors.push('The start date must be before the end date.');
+    if (!dates) { errors.push('Choose a date range (start and end date).'); return errors; }
+    if (Array.isArray(dates.errors) && dates.errors.length) {
+      errors.push.apply(errors, dates.errors);
+    } else {
+      /* Re-validate raw {start,end} too (no earliest-date floor;
+       * future end is clamped by getDates, so it is not an error). */
+      var norm = normalizeDateRange(dates.start, dates.end, todayISO());
+      errors.push.apply(errors, norm.errors);
     }
     return errors;
+  }
+  /* Live feedback while typing/picking: message + aria-invalid, no
+   * blocking and no rewriting of what the user typed (the future-end
+   * clamp is applied by getDates at extraction, and announced here). */
+  function refreshDateFeedback() {
+    var startEl = $('lxDateStart'), endEl = $('lxDateEnd');
+    var dates = getDates(false); /* announce the clamp, don't rewrite mid-typing */
+    var messages = (dates.errors || []).concat(dates.notices || []);
+    if (dates.mode === 'range' && !dates.errors.length && dates.beforeTraining) {
+      messages.push('Note: the range starts before ' + TRAINING_WINDOW_START + ', the start of the model training window. Earlier data is shown as extracted evidence / labelled fallback only.');
+    }
+    if (dates.mode === 'range' && !dates.errors.length && dates.beyondTraining) {
+      messages.push('Note: the selected range goes past ' + TRAINING_WINDOW_END + ', the end of the model training window. Data beyond the training window is shown as extracted evidence only.');
+    }
+    var warnEl = ensureDateWarningEl();
+    if (warnEl) {
+      warnEl.textContent = messages.join(' ');
+      warnEl.classList.toggle('hidden', !messages.length);
+    }
+    var invalid = dates.mode === 'range' && dates.errors.length > 0;
+    [startEl, endEl].forEach(function (el) {
+      if (!el) return;
+      if (invalid) el.setAttribute('aria-invalid', 'true');
+      else el.removeAttribute('aria-invalid');
+    });
+    syncDateInputConstraints();
+    return dates;
+  }
+  function ensureDateWarningEl() {
+    var warnEl = $('lxDateWarning');
+    if (warnEl) return warnEl;
+    /* index.html is not part of this fix; inject the message element
+     * next to the range inputs if the markup has none. */
+    var wrap = $('lxDateRangeInputs') || $('lxDateEnd');
+    if (!wrap || !wrap.parentNode || typeof document.createElement !== 'function') return null;
+    warnEl = document.createElement('p');
+    warnEl.id = 'lxDateWarning';
+    warnEl.className = 'lx-date-warning hidden';
+    warnEl.setAttribute('role', 'status');
+    wrap.parentNode.insertBefore(warnEl, wrap.nextSibling);
+    return warnEl;
+  }
+  /* Picker constraints mirror the only validation rules and nothing
+   * more: no min floor on start (any historical date), end capped at
+   * today, start capped at the chosen end. Typing is never blocked —
+   * out-of-rule typed values surface via refreshDateFeedback. */
+  function syncDateInputConstraints() {
+    var today = todayISO();
+    var startEl = $('lxDateStart'), endEl = $('lxDateEnd');
+    if (startEl) {
+      startEl.removeAttribute('min');
+      startEl.max = (endEl && isISODate(endEl.value) && endEl.value < today) ? endEl.value : today;
+    }
+    if (endEl) {
+      endEl.removeAttribute('min');
+      endEl.max = today;
+    }
+  }
+  function onCustomDateEdited() {
+    customDatesEdited = true;
+    /* Typing a custom date selects the custom-range mode, so the
+     * Today preset can never silently override typed values. */
+    var rangeRadio = $('lxDateRange');
+    if (rangeRadio && !rangeRadio.checked) rangeRadio.checked = true;
+    toggleDateInputs();
+    refreshDateFeedback();
   }
 
   /* ------------------------------------------------------------------ */
@@ -1463,14 +1599,9 @@
     var area = getArea();
     var dates = getDates();
     var errors = validateInputs(area, dates);
-    var warnEl = $('lxDateWarning');
-    if (warnEl) {
-      warnEl.textContent = dates.beyondTraining
-        ? 'Note: the selected range goes past 2025-12-31, the end of the model training window. Data beyond the training window is shown as extracted evidence only.'
-        : '';
-      warnEl.classList.toggle('hidden', !dates.beyondTraining);
-    }
+    refreshDateFeedback();
     if (errors.length) { setSummary(errors.join(' '), 'error'); return; }
+    if (dates.notices && dates.notices.length) setSummary(dates.notices.join(' '), 'warn');
 
     extracting = true;
     var extractionStartedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
@@ -1778,10 +1909,20 @@
          * implementations. window.LUPUS_EXTRACTED_VALUES carries the
          * same values for implementations that read it directly. */
         var bundle = lastBundle || window.LUPUS_LAST_BUNDLE || null;
+        /* The user's current (typed) range drives analysis, not a
+         * stale bundle/preset date. Extracted values are only sent
+         * when they were extracted for exactly this range; otherwise
+         * analysis runs median-conditioned for the typed end date
+         * until the user re-extracts. */
+        var dates = getDates();
+        var datesValid = dates && !dates.errors.length;
+        var bundleDatesMatch = !!(bundle && bundle.dates && datesValid &&
+          bundle.dates.start === dates.start && bundle.dates.end === dates.end);
         window.CortexAnalysis.request(point, {
-          date: bundle && bundle.dates ? (bundle.dates.end || bundle.dates.start) : null,
-          extracted_values: window.LUPUS_EXTRACTED_VALUES || null,
-          bundle: bundle
+          date: datesValid ? dates.end : (bundle && bundle.dates ? (bundle.dates.end || bundle.dates.start) : null),
+          dates: datesValid ? { mode: dates.mode, start: dates.start, end: dates.end } : null,
+          extracted_values: bundleDatesMatch ? (window.LUPUS_EXTRACTED_VALUES || null) : null,
+          bundle: bundleDatesMatch ? bundle : null
         });
         return true;
       }
@@ -2027,15 +2168,32 @@
     return true;
   }
   function toggleDateInputs() {
-    var rangeMode = $('lxDateRange') && $('lxDateRange').checked;
+    var rangeMode = !!($('lxDateRange') && $('lxDateRange').checked) || customDatesEdited;
     var wrap = $('lxDateRangeInputs');
     if (wrap) wrap.classList.toggle('hidden', !rangeMode);
   }
   function initDateInputs() {
     var today = todayISO();
     var start = $('lxDateStart'); var end = $('lxDateEnd');
-    if (start) { start.min = EARLIEST_DATE; start.max = today; if (!start.value) start.value = '2025-01-01'; }
-    if (end) { end.min = EARLIEST_DATE; end.max = today; if (!end.value) end.value = today; }
+    [start, end].forEach(function (el) {
+      if (!el) return;
+      /* Free typing + native picker regardless of markup: strip any
+       * readonly/disabled/min floor the HTML may carry (index.html
+       * is not part of this fix, so the JS guarantees editability). */
+      el.removeAttribute('readonly');
+      el.removeAttribute('disabled');
+      el.removeAttribute('min');
+      if (el.type !== 'date') { try { el.type = 'date'; } catch (_) { /* keep markup type */ } }
+    });
+    /* Defaults only before the user has ever edited: reopening the
+     * panel must never overwrite (or refill over) typed values. */
+    if (!customDatesEdited) {
+      if (start && !start.value) start.value = '2025-01-01';
+      if (end && !end.value) end.value = today;
+    }
+    syncDateInputConstraints();
+    toggleDateInputs();
+    ensureDateWarningEl();
   }
 
   /* ------------------------------------------------------------------ */
@@ -2116,9 +2274,25 @@
     if (pickCancelBtn) pickCancelBtn.addEventListener('click', cancelBboxPick);
 
     var dateToday = $('lxDateToday');
-    if (dateToday) dateToday.addEventListener('change', toggleDateInputs);
+    if (dateToday) dateToday.addEventListener('change', function () {
+      /* Explicitly choosing the Today preset after editing is the
+       * one case where the preset applies; typed values stay in the
+       * fields and return untouched if Range is re-selected. */
+      if (dateToday.checked) customDatesEdited = false;
+      toggleDateInputs();
+      refreshDateFeedback();
+    });
     var dateRange = $('lxDateRange');
-    if (dateRange) dateRange.addEventListener('change', toggleDateInputs);
+    if (dateRange) dateRange.addEventListener('change', function () {
+      toggleDateInputs();
+      refreshDateFeedback();
+    });
+    ['lxDateStart', 'lxDateEnd'].forEach(function (id) {
+      var el = $(id);
+      if (!el) return;
+      el.addEventListener('input', onCustomDateEdited);
+      el.addEventListener('change', onCustomDateEdited);
+    });
 
     var extractBtn = $('lxExtractBtn');
     if (extractBtn) extractBtn.addEventListener('click', function () {
@@ -2206,6 +2380,11 @@
     forgetAllKeys: forgetAllKeys,
     getArea: getArea,
     getDates: getDates,
+    todayISO: todayISO,
+    isISODate: isISODate,
+    normalizeDateRange: normalizeDateRange,
+    validateInputs: validateInputs,
+    refreshDateFeedback: refreshDateFeedback,
     run: runExtraction,
     getBundle: function () { return lastBundle; },
     isBboxPicking: function () { return !!bboxPick; },
