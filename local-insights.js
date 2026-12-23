@@ -99,12 +99,71 @@
   document.head.appendChild(style);
   window.addEventListener('cortex:place-selected', event => render(event.detail));
   window.addEventListener('cortex:analysis-ready', event => {
-    const report = event.detail;
+    const report = event.detail || {};
     const panel = document.getElementById('communityPanel');
     if (!panel) return;
     const location = report.location || {};
     const warnings = Array.isArray(report.warnings) ? report.warnings : [];
-    const recommendations = Array.isArray(report.recommendations) ? report.recommendations : [];
-    panel.innerHTML = `<section class="local-insights" aria-live="polite"><div class="local-insights__heading"><div><span class="eyebrow">Model-backed spatial intelligence</span><h2>${escape(location.name || 'Selected location')}</h2><p><span class="coordinate-dot"></span>${Number(location.lat).toFixed(5)}, ${Number(location.lon ?? location.lng).toFixed(5)}</p></div><span class="local-insights__badge">Evidence received</span></div><div class="local-insights__section-head"><span>Model warnings</span><small>${warnings.length} returned</small></div><div class="local-insights__cards">${warnings.length ? warnings.map((warning, index) => `<article class="local-need"><span class="local-need__rank">0${index + 1}</span><span class="local-need__icon">Risk</span><div class="local-need__copy"><strong>${escape(warning.title || warning.component || 'Warning')}</strong><small>${escape(warning.message || warning.summary || 'No explanatory text returned.')}</small></div><b>${warning.score ?? '—'}<em>${warning.score != null ? '/100' : ''}</em></b></article>`).join('') : '<div class="empty-plan"><span>No warnings returned</span><h3>Data unavailable</h3><p>The model report contains no location-specific warnings yet.</p></div>'}</div><div class="local-insights__section-head"><span>Recommended actions</span><small>From the model report</small></div><div class="need-cases">${recommendations.length ? recommendations.map((item, index) => `<article><h5>${String(index + 1).padStart(2, '0')} | ${escape(item.title || item.action || 'Recommendation')}</h5><p>${escape(item.description || item.rationale || item.text || 'No description returned.')}</p></article>`).join('') : '<div class="empty-plan"><span>No actions returned</span><h3>Data unavailable</h3><p>Recommendations will appear when supplied by the analysis model.</p></div>'}</div></section>`;
+
+    // Recommendations: tiered object of strings (current backend),
+    // with array-of-objects tolerated for older/other reports.
+    const TIERS = [
+      ['individual', 'Individual'],
+      ['community', 'Community'],
+      ['industrial', 'Industrial'],
+      ['government', 'Government / municipal'],
+    ];
+    const rec = report.recommendations;
+    const tiers = TIERS.map(([key, label]) => {
+      let items = [];
+      if (rec && !Array.isArray(rec) && Array.isArray(rec[key])) items = rec[key];
+      else if (Array.isArray(rec) && key === 'community') items = rec;
+      const texts = [...new Set(items.map(item =>
+        typeof item === 'string' ? item
+          : (item && (item.text || item.action || item.title || item.description)) || ''
+      ).filter(Boolean))];
+      return { key, label, texts };
+    }).filter(tier => tier.texts.length);
+    const actionCount = tiers.reduce((sum, tier) => sum + tier.texts.length, 0);
+
+    const needCards = warnings.length ? warnings.map((warning, index) => `
+      <article class="local-need">
+        <span class="local-need__rank">${String(index + 1).padStart(2, '0')}</span>
+        <span class="local-need__icon">${escape(warning.index || 'Risk')}</span>
+        <div class="local-need__copy">
+          <strong>${escape(warning.component_name || warning.title || warning.index_name || 'Community need')}</strong>
+          <small>${escape(warning.message || warning.summary || 'No explanatory text returned.')}</small>
+        </div>
+        <b>${escape(warning.severity || '')}</b>
+      </article>`).join('')
+      : '<div class="empty-plan"><span>No warnings returned</span><h3>No urgent community needs flagged</h3><p>The model report contains no location-specific warnings for this run.</p></div>';
+
+    const actionHtml = tiers.length ? tiers.map(tier => `
+      <div class="local-insights__section-head"><span>${escape(tier.label)} actions</span><small>${tier.texts.length} returned</small></div>
+      <div class="need-cases">${tier.texts.slice(0, 8).map((text, index) => `
+        <article><h5>${String(index + 1).padStart(2, '0')}</h5><p>${escape(text)}</p></article>`).join('')}
+        ${tier.texts.length > 8 ? `<p class="local-insights__note">+${tier.texts.length - 8} more in the index Planning tabs.</p>` : ''}
+      </div>`).join('')
+      : '<div class="empty-plan"><span>No actions returned</span><h3>Data unavailable</h3><p>Recommendations will appear when supplied by the analysis model.</p></div>';
+
+    panel.innerHTML = `<section class="local-insights" aria-live="polite">
+      <div class="local-insights__heading"><div><span class="eyebrow">Model-backed spatial intelligence</span><h2>${escape(location.name || 'Selected location')}</h2><p><span class="coordinate-dot"></span>${Number(location.lat).toFixed(5)}, ${Number(location.lon ?? location.lng).toFixed(5)}</p></div><span class="local-insights__badge">Evidence received</span></div>
+      <div class="local-insights__section-head"><span>Community needs</span><small>${warnings.length} warning${warnings.length === 1 ? '' : 's'} returned</small></div>
+      <div class="local-insights__cards">${needCards}</div>
+      <div class="local-insights__section-head"><span>Recommended actions</span><small>${actionCount} from the model report</small></div>
+      ${actionHtml}
+    </section>`;
+  });
+
+  // Without this, a failed analysis (backend down) leaves the panel on
+  // "Awaiting evidence" forever.
+  window.addEventListener('cortex:analysis-error', event => {
+    const panel = document.getElementById('communityPanel');
+    if (!panel) return;
+    const message = (event.detail && event.detail.error) || 'Analysis unavailable.';
+    panel.innerHTML = `<section class="local-insights" aria-live="polite">
+      <div class="local-insights__heading"><div><span class="eyebrow">Coordinate-centred intelligence</span><h2>Community needs unavailable</h2></div><span class="local-insights__badge">No evidence</span></div>
+      <div class="empty-plan"><span>Analysis failed</span><h3>Model backend not reached</h3><p>${escape(message)} Start the backend, then select the place again — community needs and actions will appear here.</p></div>
+    </section>`;
   });
 }());
