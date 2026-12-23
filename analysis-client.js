@@ -133,6 +133,105 @@
       return res.json();
     } finally { clearTimeout(timer); }
   }
-  window.CortexAnalysis = { request, ingest, fetchLiveReport, snapshot: () => ({ ...state }) };
+  /* ---- AI chat -------------------------------------------------------
+   * POST /api/chat {message, history, report, scenario}
+   *   -> {answer, sources, suggestions, grounded_in}
+   * The chat is grounded in the already-computed model report: a trimmed
+   * copy rides along (same idea as fetchLiveReport) so the backend never
+   * re-runs the model just to answer questions about its scores. The
+   * browser invents no environmental values of its own. */
+  function capList(value, max) {
+    return Array.isArray(value) ? value.slice(0, max) : value;
+  }
+
+  /* needs / actions / trends / scenario may live on the snapshot, on the
+   * report itself, or nested under report.analysis depending on which
+   * surface produced them — take the first place that actually has one. */
+  function snapshotExtra(key) {
+    const a = state.analysis || {};
+    const candidates = [state[key], a[key], a.analysis && a.analysis[key],
+      key === 'scenario' && state.request && state.request.scenario];
+    return candidates.find(v => v !== undefined && v !== null && v !== '') ?? null;
+  }
+
+  function trimmedChatReport() {
+    const a = state.analysis;
+    if (!a) return null;
+    const report = {
+      analysis_id: a.analysis_id, model_version: a.model_version,
+      schema_version: a.schema_version, scoring_version: a.scoring_version,
+      location: a.location, time: a.time, data_quality: a.data_quality,
+      indices: Object.fromEntries(Object.entries(a.indices || {}).map(
+        ([k, v]) => [k, v && typeof v === 'object'
+          ? { name: v.name, score: v.score, label: v.label, coverage: v.coverage ?? v.coverage_pct }
+          : v])),
+      hwi: a.hwi, overall: a.overall, overall_score: a.overall_score,
+      components: Object.fromEntries(Object.entries(a.components || {}).map(
+        ([k, c]) => [k, { name: c?.name, score: c?.score, value: c?.value, unit: c?.unit, availability: c?.availability }])),
+      analysis: a.analysis ? {
+        summary: a.analysis.summary,
+        findings: capList(a.analysis.findings, 12),
+        risks: capList(a.analysis.risks, 12),
+      } : null,
+      warnings: capList(a.warnings, 12),
+      recommendations: a.recommendations,
+      history: a.history ? { trend: a.history.trend, anomalies: capList(a.history.anomalies, 8) } : null,
+      forecasts: a.forecasts ? { horizon: a.forecasts.horizon, note: a.forecasts.note, uncertainty: a.forecasts.uncertainty } : null,
+      provenance: a.provenance ? { limitations: capList(a.provenance.limitations, 8) } : null,
+    };
+    for (const key of ['needs', 'actions', 'trends']) {
+      const extra = snapshotExtra(key);
+      if (extra !== null) report[key] = capList(extra, 20);
+    }
+    return report;
+  }
+
+  function sanitizedHistory(history) {
+    if (!Array.isArray(history)) return [];
+    return history
+      .filter(m => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+      .slice(-12)
+      .map(m => ({ role: m.role, content: m.content.slice(0, 2000) }));
+  }
+
+  async function fetchChat(message, history) {
+    const text = String(message || '').trim();
+    if (!text) throw new Error('Type a question first.');
+    if (!apiBase) throw new Error('Chat unavailable: model backend is not configured.');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 90000);
+    let res;
+    try {
+      res = await fetch(`${apiBase}/api/chat`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: text,
+          history: sanitizedHistory(history),
+          report: trimmedChatReport(),
+          scenario: snapshotExtra('scenario'),
+        }),
+        signal: ctrl.signal,
+      });
+    } catch (error) {
+      if (error && error.name === 'AbortError') throw new Error('The chat service took too long to answer. Please try again.');
+      throw new Error('Could not reach the chat service. Check that the model backend is running, then retry.');
+    } finally { clearTimeout(timer); }
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-JSON error page */ }
+    if (!res.ok) {
+      const detail = data && (data.detail || data.error || data.message);
+      throw new Error(typeof detail === 'string' && detail ? detail : `Chat request failed (${res.status}).`);
+    }
+    if (!data || typeof data.answer !== 'string' || !data.answer.trim()) {
+      throw new Error('The chat service returned an empty answer. Please try again.');
+    }
+    return {
+      answer: data.answer,
+      sources: Array.isArray(data.sources) ? data.sources : [],
+      suggestions: Array.isArray(data.suggestions) ? data.suggestions.filter(s => typeof s === 'string' && s.trim()).slice(0, 4) : [],
+      grounded_in: data.grounded_in ?? null,
+    };
+  }
+  window.CortexAnalysis = { request, ingest, fetchLiveReport, fetchChat, snapshot: () => ({ ...state }) };
   window.addEventListener('cortex:place-selected', event => request(event.detail));
 }());

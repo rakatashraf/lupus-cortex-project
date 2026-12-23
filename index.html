@@ -109,7 +109,7 @@
           <div class="feature-card">
             <div class="feature-icon">🧠</div>
             <h3>AI-Powered Analysis</h3>
-            <p>Gemini AI provides smart insights.</p>
+            <p>Ask questions about a place and get answers grounded in its Lupus Cortex analysis, with sources.</p>
           </div>
           <div class="feature-card">
             <div class="feature-icon">📈</div>
@@ -566,23 +566,24 @@
       <div class="chatbot-container">
         <div class="chatbot-header">
           <h2>🤖 AI Urban Planning Assistant</h2>
-          <p class="chatbot-subtitle">Powered by Gemini 2.5 Flash AI</p>
+          <p class="chatbot-subtitle">Answers grounded in your Lupus Cortex analysis — run an analysis, then ask anything about it.</p>
         </div>
 
-        <div class="chat-messages" id="chatMessages">
+        <div class="chat-messages" id="chatMessages" role="log" aria-live="polite" aria-label="Chat conversation">
           <!-- Messages will be populated here -->
         </div>
 
         <div class="quick-actions">
-          <button class="quick-btn" data-prompt="What are the key urban health metrics for this location?">Key Metrics</button>
-          <button class="quick-btn" data-prompt="Provide policy recommendations for improving air quality">Policy Advice</button>
-          <button class="quick-btn" data-prompt="How can residents participate in urban planning?">Resident Engagement</button>
-          <button class="quick-btn" data-prompt="Show me urban health policy data">Policy Data</button>
+          <button type="button" class="quick-btn" data-prompt="What is hurting this place most right now?">What is hurting this place most right now?</button>
+          <button type="button" class="quick-btn" data-prompt="Why is the overall score what it is — which indices pull it down?">Why is the overall score what it is?</button>
+          <button type="button" class="quick-btn" data-prompt="What should be fixed first here, and who should do it?">What should be fixed first here?</button>
+          <button type="button" class="quick-btn" data-prompt="How is air quality and heat affecting people here?">How are air quality and heat affecting people here?</button>
+          <button type="button" class="quick-btn" data-prompt="What evidence is this analysis based on, and how reliable is it?">What evidence is this based on?</button>
         </div>
 
         <div class="chat-input-container">
-          <input type="text" id="chatInput" placeholder="Ask about urban planning, policies, or city health..." />
-          <button class="btn primary" id="sendChatBtn">Send</button>
+          <input type="text" id="chatInput" placeholder="Ask anything about this place — e.g. why is the heat score low?" aria-label="Ask a question about this place" autocomplete="off" enterkeyhint="send" />
+          <button type="button" class="btn primary" id="sendChatBtn">Send</button>
         </div>
       </div>
     </section>

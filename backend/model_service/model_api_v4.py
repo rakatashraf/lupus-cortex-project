@@ -89,7 +89,7 @@ import joblib
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from report_schema_v3 import (
     SCHEMA_VERSION, CANONICAL_COMPONENTS, INDICES, INDEX_DEFS,
@@ -1601,7 +1601,8 @@ def root():
         "endpoints": ["/health", "/predict", "/api/analyze", "/api/dashboard",
                       "/api/extract", "/api/scenario", "/api/verify-key",
                       "/api/proxy/openaq", "/api/proxy/worldpop", "/api/overpass",
-                      "/api/proxy/power", "/api/proxy/airquality", "/api/report/live"],
+                      "/api/proxy/power", "/api/proxy/airquality", "/api/report/live",
+                      "/api/chat"],
         "docs": "/docs",
     }
 
@@ -1716,6 +1717,62 @@ def live_report(req: LiveReportRequest):
         return build_live_report(report, only_index=req.index)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+
+
+class ChatHistoryMessage(BaseModel):
+    # Accepts both shapes the frontend may send: {role, content} and the
+    # chatbot stub's {type, content} (text also accepted for content).
+    role: str | None = Field(default=None, max_length=20)
+    type: str | None = Field(default=None, max_length=20)
+    content: str | None = Field(default=None, max_length=4000)
+    text: str | None = Field(default=None, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    """AI Chat: free-text question about a report the client holds.
+
+    No LLM exists in this service — chat.py is a rule/template intent
+    engine grounded in the supplied report (plus optional Scenario Lab
+    result). Live web search runs only when the question explicitly
+    asks for external evidence / a case study. Caps: message 2000
+    chars, history 20 messages of 4000 chars (the engine further
+    trims to the last 12 / 2000 chars). report/scenario are optional:
+    without a scored report the answer honestly prompts the user to
+    run an analysis instead of inventing values.
+    """
+    message: str = Field(..., min_length=1, max_length=2000)
+    history: list[ChatHistoryMessage] = Field(default_factory=list,
+                                              max_length=20)
+    report: dict | None = None
+    scenario: dict | None = None
+
+    @field_validator("message")
+    @classmethod
+    def _message(cls, v):
+        v = v.strip()
+        if not v:
+            raise ValueError("message must not be empty")
+        return v
+
+
+@app.post("/api/chat")
+def chat(req: ChatRequest):
+    """Conversational answer grounded in the supplied report.
+
+    Returns {answer, sources, grounded_in, suggestions, method}.
+    sources is non-empty only for external/case-study questions, where
+    live_report's strict-relevance live search is reused and cited.
+    """
+    from chat import answer_chat
+    history = [{"role": item.role or item.type or "user",
+                "content": item.content or item.text or ""}
+               for item in req.history]
+    scenario = req.scenario
+    if scenario is None and isinstance(req.report, dict):
+        scenario = req.report.get("scenario")
+    return answer_chat(req.message, history=history, report=req.report,
+                       scenario=scenario if isinstance(scenario, dict)
+                       else None)
 
 
 @app.post("/api/dashboard")
