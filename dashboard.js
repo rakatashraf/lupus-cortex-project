@@ -363,7 +363,7 @@ function switchIndexTab(tabId) {
 }
 
 function componentCondition(score) {
-  if (!Number.isFinite(Number(score))) return 'Data unavailable';
+  if (score == null || score === '' || !Number.isFinite(Number(score))) return 'Data unavailable';
   if (score >= 81) return 'Perfect and standard for livelihood and biodiversity';
   if (score >= 61) return 'Good for daily life but can be better';
   if (score >= 41) return 'Needs improvement as soon as possible';
@@ -373,17 +373,44 @@ function componentCondition(score) {
 
 function directionAwareComponentScore(component) {
   // Scores are model-owned; frontend only formats an already validated result.
-  return Number.isFinite(Number(component.score)) ? Number(component.score) : null;
+  return (component.score != null && component.score !== '' && Number.isFinite(Number(component.score))) ? Number(component.score) : null;
 }
 
 function renderComponentsTab(d) {
-  const liveRaw = currentIndexDetail?.liveIndex?.components?.length ? currentIndexDetail.liveIndex.components : [];
+  // Backend indices[key].components is a list of canonical id strings; the
+  // scored component objects live in indices[key].detail.components (and in
+  // the report-level components map). Reading the id strings dropped every
+  // live row and fell back to the defined "awaiting model" table even when
+  // the index score and analysis values were present. Collect scored
+  // objects from every live source, keyed by canonical id.
+  const key = currentIndexDetail?.key;
+  const report = latestAnalysisReport();
+  const definedIds = new Set((d.components || []).map(c => c.canonicalId || c.id).filter(Boolean));
+  const liveById = new Map();
+  const addLive = (rows) => {
+    const list = Array.isArray(rows) ? rows : (rows && typeof rows === 'object' ? Object.values(rows) : []);
+    list.forEach(c => {
+      if (!c || typeof c !== 'object') return;
+      const id = c.canonicalId || c.id;
+      if (!id || (definedIds.size && !definedIds.has(id))) return;
+      const prev = liveById.get(id) || {};
+      liveById.set(id, { ...prev, ...c,
+        score: (c.score != null && Number.isFinite(Number(c.score))) ? c.score : prev.score,
+        value: c.value ?? prev.value, unit: c.unit || prev.unit,
+        name: c.name || prev.name });
+    });
+  };
+  addLive(report?.components);
+  addLive(report?.indices?.[key]?.detail?.components);
+  addLive(currentIndexDetail?.liveIndex?.detail?.components);
+  addLive(currentIndexDetail?.liveIndex?.components);
+  const liveRaw = [...liveById.values()];
   if (liveRaw.length) {
     // Live rows carry id/name/value/unit/score only; merge defined metadata
     // (weight/direction/unit/calculation) by canonical id so no cell renders
     // "undefined". Rows with neither id nor name are dropped.
     const definedById = new Map((d.components || []).map(c => [c.canonicalId || c.id || c.name, c]));
-    const liveComponents = liveRaw
+    const merged = liveRaw
       .filter(c => c && (c.id || c.canonicalId || c.name))
       .map(c => ({ ...(definedById.get(c.id || c.canonicalId) || {}), ...c,
         canonicalId: c.canonicalId || c.id,
@@ -392,6 +419,13 @@ function renderComponentsTab(d) {
         direction: c.direction || definedById.get(c.id)?.direction,
         unit: c.unit || definedById.get(c.id)?.unit,
         calculation: c.calculation || definedById.get(c.id)?.calculation }));
+    // Keep every defined component visible; ones without a live score show
+    // "Data unavailable" instead of disappearing or "awaiting model".
+    const mergedIds = new Set(merged.map(c => c.canonicalId));
+    const liveComponents = [
+      ...(d.components || []).map(def => merged.find(c => c.canonicalId === (def.canonicalId || def.id)) || { ...def, canonicalId: def.canonicalId || def.id, score: null }),
+      ...merged.filter(c => !mergedIds.has(c.canonicalId) || !(d.components || []).some(def => (def.canonicalId || def.id) === c.canonicalId)),
+    ];
     if (liveComponents.length) return renderComponentsTable(liveComponents, true);
   }
   const defined = d.components || [];
