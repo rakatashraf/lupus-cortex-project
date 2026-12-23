@@ -123,6 +123,24 @@
   }
 
   window.initUseCases = initUseCases;
+  // Auto-init: the app never calls initUseCases, so wire it ourselves.
+  // initUseCases is idempotent (onclick reassignment + chip guard), so
+  // calling it on DOM ready, on nav clicks, and when the section's
+  // elements appear late is safe.
+  function autoInit() { initUseCases(); }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', autoInit);
+  } else {
+    autoInit();
+  }
+  document.addEventListener('click', () => setTimeout(autoInit, 0), true);
+  if (!byId('analyzeScenarioBtn') && window.MutationObserver) {
+    const observer = new MutationObserver(() => {
+      if (byId('analyzeScenarioBtn')) { autoInit(); observer.disconnect(); }
+    });
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    setTimeout(() => observer.disconnect(), 30000);
+  }
   window.addEventListener('cortex:analysis-ready', e => renderScenarioReport(e.detail));
   window.addEventListener('cortex:analysis-error', e => {
     if (window.CortexAnalysis?.snapshot?.().request?.scenario) {
