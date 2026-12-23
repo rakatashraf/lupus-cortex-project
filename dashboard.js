@@ -1400,7 +1400,12 @@ function collectReportComponents(report) {
   const out = [];
   const perf = (report.components && typeof report.components === 'object') ? report.components : {};
   Object.entries(report.indices || {}).forEach(([indexKey, idx]) => {
-    (idx.components || []).forEach(c => {
+    // indices[key].components is canonical id strings; scored objects are
+    // in idx.detail.components. Fall back to report.components by id.
+    const detailComps = (idx.detail?.components || []).filter(c => c && typeof c === 'object');
+    const rows = detailComps.length ? detailComps
+      : (idx.components || []).map(c => (typeof c === 'string' ? (perf[c] || { id: c }) : c));
+    rows.forEach(c => {
       const canonicalId = c.canonicalId || c.id || null;
       const name = c.name || c.id || canonicalId || 'Component';
       out.push({
@@ -1409,7 +1414,7 @@ function collectReportComponents(report) {
         name,
         indexKey,
         indexName: idx.name || indexKey,
-        score: Number.isFinite(Number(c.score)) ? Number(c.score) : null,
+        score: (c.score != null && Number.isFinite(Number(c.score))) ? Number(c.score) : null,
         unit: c.unit || '',
         direction: c.direction || '',
         weight: Number.isFinite(Number(c.weight)) ? Number(c.weight) : null,
