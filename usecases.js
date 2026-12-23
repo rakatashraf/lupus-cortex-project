@@ -353,6 +353,49 @@
     };
   }
 
+  // Last analysed place, from the freshest source available. The
+  // in-memory snapshot is empty after a page refresh, so fall back to
+  // the extractor's last bundle (window, then its localStorage copy).
+  function lastAnalysedPlace() {
+    const snap = window.CortexAnalysis?.snapshot?.() || {};
+    let bundle = window.LUPUS_LAST_BUNDLE || null;
+    if (!bundle) {
+      try { bundle = JSON.parse(localStorage.getItem('lupus_cortex_pending_bundle') || 'null'); }
+      catch (_) { bundle = null; }
+    }
+    const bundlePoint = bundle && (bundle.area || bundle.point || bundle.location);
+    const candidates = [snap.analysis?.location, snap.request, bundlePoint];
+    for (const c of candidates) {
+      const lat = Number(c?.lat), lon = Number(c?.lon ?? c?.lng);
+      if (Number.isFinite(lat) && lat >= -90 && lat <= 90
+          && Number.isFinite(lon) && lon >= -180 && lon <= 180) {
+        return { lat, lon, name: c.name || bundle?.area?.name || '' };
+      }
+    }
+    return null;
+  }
+
+  // Prefill coordinates + name from the last analysed place. A value
+  // the user typed themselves is never overwritten; a value we
+  // prefilled earlier follows the newest analysed place.
+  function prefillLocation() {
+    const locInput = byId('usecaseLocation');
+    if (!locInput) return;
+    const place = lastAnalysedPlace();
+    if (!place) return;
+    const coords = `${place.lat}, ${place.lon}`;
+    if (!locInput.value.trim() || locInput.value === locInput.dataset.prefilledCoords) {
+      locInput.value = coords;
+      locInput.dataset.prefilledCoords = coords;
+    }
+    const nameInput = byId('usecaseLocationName');
+    if (nameInput && place.name
+        && (!nameInput.value.trim() || nameInput.value === nameInput.dataset.prefilledName)) {
+      nameInput.value = place.name;
+      nameInput.dataset.prefilledName = place.name;
+    }
+  }
+
   function initUseCases() {
     ensureStyles();
     const button = byId('analyzeScenarioBtn');
@@ -366,13 +409,7 @@
       wirePanel(panel);
       syncBuilder();
     }
-    const req = window.CortexAnalysis?.snapshot?.().request;
-    const locInput = byId('usecaseLocation');
-    if (locInput && !locInput.value && req && Number.isFinite(req.lat)) {
-      locInput.value = `${req.lat}, ${req.lon}`;
-      const nameInput = byId('usecaseLocationName');
-      if (nameInput && !nameInput.value && req.name) nameInput.value = req.name;
-    }
+    prefillLocation();
   }
 
   function analyzeScenario() {
@@ -560,7 +597,8 @@
   window.initUseCases = initUseCases;
   // Exposed for tests and debugging; the app itself needs only initUseCases.
   window.CortexUseCases = { THEMES, AUDIENCES, USE_CASES, composeDescription,
-    buildScenarioRequest, verdictFor, galleryHtml, reportHtml, state };
+    buildScenarioRequest, verdictFor, galleryHtml, reportHtml, state,
+    lastAnalysedPlace, prefillLocation };
   // Auto-init: the app never calls initUseCases, so wire it ourselves.
   // initUseCases is idempotent (onclick reassignment + panel guard), so
   // calling it on DOM ready, on nav clicks, and when the section's
@@ -579,7 +617,11 @@
     observer.observe(document.documentElement, { childList: true, subtree: true });
     setTimeout(() => observer.disconnect(), 30000);
   }
-  window.addEventListener('cortex:analysis-ready', e => renderScenarioReport(e.detail));
+  window.addEventListener('cortex:analysis-request', () => prefillLocation());
+  window.addEventListener('cortex:analysis-ready', e => {
+    prefillLocation();
+    renderScenarioReport(e.detail);
+  });
   window.addEventListener('cortex:analysis-error', e => {
     if (window.CortexAnalysis?.snapshot?.().request?.scenario) {
       renderWaiting(`Scenario analysis failed: ${e.detail?.error || 'backend unavailable'}. Check the model backend is running, then try again.`);
