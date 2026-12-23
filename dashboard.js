@@ -216,6 +216,7 @@ function openIndexDetail(key, liveIndex) {
 
   document.getElementById('indexSummaryRow').innerHTML = renderSummaryRow(score, target, progress, status);
 
+  ensureIndexReportTabs();
   // Default tab
   switchIndexTab('components');
 
@@ -282,7 +283,7 @@ function renderDashboardFromAnalysis(report) {
   renderDashboard(appState.healthData);
   currentReport = report;
   renderTrendsSection(report);
-  renderLiveReportSection(report);
+  fetchLiveReportForIndexTabs(report);
 }
 
 function statusIcon(s) {
@@ -356,6 +357,9 @@ function switchIndexTab(tabId) {
   else if (tabId === 'warnings')    container.innerHTML = renderWarningsTab();
   else if (tabId === 'predictions') container.innerHTML = renderPredictionsTab();
   else if (tabId === 'performance') container.innerHTML = renderPerformanceTab();
+  else if (tabId === 'analysis')    container.innerHTML = renderIndexAnalysisTab();
+  else if (tabId === 'planning')    container.innerHTML = renderIndexPlanningTab();
+  else if (tabId === 'caseStudy')   container.innerHTML = renderIndexCaseStudyTab();
 }
 
 function componentCondition(score) {
@@ -429,26 +433,40 @@ function normalizeReportList(value) {
   if (Array.isArray(value)) {
     return value.map(item => {
       if (typeof item === 'string') return item;
-      if (item && typeof item === 'object') return item.text || item.message || item.title || item.recommendation || JSON.stringify(item);
+      if (item && typeof item === 'object') return item.text || item.message || item.title || item.recommendation || Object.values(item).filter(v => typeof v === 'string').join(' — ');
       return String(item);
     }).filter(Boolean);
   }
-  if (typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+  if (typeof value === 'object') return Object.entries(value).map(([k, v]) => `${k}: ${typeof v === 'object' ? Object.values(v).filter(x => typeof x === 'string').join(' — ') : v}`);
   return [String(value)];
 }
 
 function renderSuggestionsTab() {
+  const sec = liveSectionForCurrentIndex();
+  if (liveReportState === 'loading') return liveReportLoadingHtml('Suggestions');
+  if (sec?.suggestions?.length) return `<h3 class="tab-heading">Suggestions — ${escapeDashboardText(sec.index)}</h3>
+    <p class="tab-sub">What to do about ${escapeDashboardText(sec.name || sec.index)} at this place, from this run's analysis and live-searched evidence.</p>
+    <ul class="insight-list">${sec.suggestions.map(x => `<li>${escapeDashboardText(x)}</li>`).join('')}</ul>${liveSourcesHtml(sec)}`;
+  if (currentIndexDetail?.key === 'HWI' && liveReportData?.master_plan?.stakeholders?.length)
+    return renderIndexPlanningTab();
   const items = normalizeReportList(latestAnalysisReport()?.recommendations);
-  if (!items.length) return '<h3 class="tab-heading">Suggestions</h3><p class="tab-sub">No suggestions have been returned by the model yet. Suggestions appear here after an analysis.</p>';
-  return '<h3 class="tab-heading">Suggestions</h3><p class="tab-sub">Recommendations returned by the model for this analysis.</p><ul class="insight-list">' +
-    items.map(item => `<li>${escapeDashboardText(item)}</li>`).join('') + '</ul>';
+  if (!items.length) return '<h3 class="tab-heading">Suggestions</h3><p class="tab-sub">Suggestions appear here after an analysis — open this tab again once the live search finishes.</p>';
+  return '<h3 class="tab-heading">Suggestions</h3><ul class="insight-list">' + items.map(i => `<li>${escapeDashboardText(i)}</li>`).join('') + '</ul>';
 }
 
 function renderWarningsTab() {
+  const sec = liveSectionForCurrentIndex();
+  if (liveReportState === 'loading') return liveReportLoadingHtml('Warnings');
+  if (sec) {
+    const items = sec.warnings?.length ? sec.warnings
+      : [`No specific warning was returned for ${sec.index} in this run. Its score is ${sec.score ?? '—'}/100 (${sec.label || ''}); keep watching the bottleneck${sec.worst ? ' — ' + sec.worst.name + ' at ' + sec.worst.score + '/100' : ''}.`];
+    return `<h3 class="tab-heading">Warnings — ${escapeDashboardText(sec.index)}</h3>
+      <p class="tab-sub">Risks and watch-outs for ${escapeDashboardText(sec.name || sec.index)} at this place.</p>
+      <ul class="insight-list">${items.map(x => `<li>${escapeDashboardText(x)}</li>`).join('')}</ul>${liveSourcesHtml(sec)}`;
+  }
   const items = normalizeReportList(latestAnalysisReport()?.warnings);
-  if (!items.length) return '<h3 class="tab-heading">Warnings</h3><p class="tab-sub">No warnings have been returned by the model yet. Warnings appear here after an analysis.</p>';
-  return '<h3 class="tab-heading">Warnings</h3><p class="tab-sub">Warnings returned by the model for this analysis.</p><ul class="insight-list">' +
-    items.map(item => `<li>${escapeDashboardText(item)}</li>`).join('') + '</ul>';
+  if (!items.length) return '<h3 class="tab-heading">Warnings</h3><p class="tab-sub">Warnings appear here after an analysis.</p>';
+  return '<h3 class="tab-heading">Warnings</h3><ul class="insight-list">' + items.map(i => `<li>${escapeDashboardText(i)}</li>`).join('') + '</ul>';
 }
 
 function renderPredictionsTab() {
@@ -459,7 +477,7 @@ function renderPredictionsTab() {
       const last = value.length ? value[value.length - 1] : null;
       return `<tr><td><strong>${escapeDashboardText(key)}</strong></td><td>${escapeDashboardText(last ?? '—')}</td><td>${value.length} horizon step(s)</td></tr>`;
     }
-    if (value && typeof value === 'object') return `<tr><td><strong>${escapeDashboardText(key)}</strong></td><td colspan="2">${escapeDashboardText(JSON.stringify(value))}</td></tr>`;
+    if (value && typeof value === 'object') { const last = value.value ?? value.score ?? value.latest ?? '—'; return `<tr><td><strong>${escapeDashboardText(key)}</strong></td><td>${escapeDashboardText(last)}</td><td>Model horizon forecast</td></tr>`; }
     return `<tr><td><strong>${escapeDashboardText(key)}</strong></td><td>${escapeDashboardText(value ?? '—')}</td><td>—</td></tr>`;
   }).join('');
   return `<h3 class="tab-heading">Predictions</h3>
@@ -500,7 +518,11 @@ function renderBackendOutlook() {
   const report = window.CortexAnalysis?.snapshot?.().analysis;
   const forecasts = report?.forecasts;
   if (!forecasts || !Object.keys(forecasts).length) return '<h3 class="tab-heading">Forecast</h3><p class="tab-sub">Forecast unavailable. This frontend does not extrapolate environmental trends.</p>';
-  return `<h3 class="tab-heading">Model Forecast</h3><pre class="model-forecast-data">${escapeDashboardText(JSON.stringify(forecasts, null, 2))}</pre>`;
+  const lines = Object.entries(forecasts).map(([k, v]) => {
+    const last = Array.isArray(v) ? v[v.length - 1] : (v && typeof v === 'object' ? (v.value ?? v.score ?? v.latest) : v);
+    return `<li><strong>${escapeDashboardText(k)}</strong> is forecast to reach ${escapeDashboardText(last ?? '—')} over the model horizon.</li>`;
+  }).join('');
+  return `<h3 class="tab-heading">Model Forecast</h3><p class="tab-sub">Where each index is heading, in plain language.</p><ul class="insight-list">${lines}</ul>`;
 }
 
 function escapeDashboardText(value) {
@@ -1364,7 +1386,7 @@ function findCompForecast(report, comp) {
     const v = fc[candidates[i]];
     if (v === undefined) continue;
     if (Array.isArray(v)) return v.length ? 'Latest predicted: ' + v[v.length - 1] + ' (' + v.length + ' horizon step(s))' : 'Returned, empty';
-    if (v && typeof v === 'object') return JSON.stringify(v);
+    if (v && typeof v === 'object') { const last = v.value ?? v.score ?? v.latest; return last == null ? 'Returned by model' : 'Latest predicted: ' + last; }
     return String(v);
   }
   return null;
@@ -1954,59 +1976,156 @@ async function handleCoordsApply() {
 })();
 
 
-/* ---- Live natural-language report (searched fresh every analysis) ---- */
+/* ---- Live natural-language report, inside the index tabs ----
+ * Reference presentation (rakatashraf.github.io/lupus-cortexdata):
+ * per-index detail modal with tabs — overview summary tiles, then
+ * Components / Data Sources / Technology / Formula, and planner-style
+ * Overview / Action Plans / Stakeholders / Analysis. Here the live
+ * report lives in each index's own tabs (Analysis Report, Suggestions,
+ * Warnings, Planning, Case Study); the HWI tab carries the overall
+ * summary + stakeholder master plan. Nothing is rendered on the
+ * dashboard itself, and no JSON is shown to the user. The report is
+ * searched fresh on every analysis and held only in memory. */
 let liveReportSeq = 0;
-function liveReportContainer() {
-  let el = document.getElementById('liveReportSection');
-  if (!el) {
-    el = document.createElement('section');
-    el.id = 'liveReportSection';
-    el.className = 'live-report-section';
-    const anchor = document.getElementById('indicesGrid') || document.querySelector('main') || document.body;
-    anchor.parentNode.insertBefore(el, anchor.nextSibling);
-  }
-  return el;
-}
-async function renderLiveReportSection(report) {
+let liveReportData = null;
+let liveReportState = 'idle'; // idle | loading | ready | error
+let liveReportError = '';
+
+async function fetchLiveReportForIndexTabs(report) {
   const seq = ++liveReportSeq;
-  const el = liveReportContainer();
-  el.innerHTML = '<h3 class="tab-heading">Index-by-Index Analysis, Master Plan &amp; Global Case Studies</h3>' +
-    '<p class="tab-sub">Searching the internet live for this place and these scores — fresh sources every run, nothing cached…</p>';
+  liveReportState = 'loading'; liveReportData = null; liveReportError = '';
+  document.getElementById('liveReportSection')?.remove(); // old dashboard block
+  refreshOpenIndexTab();
   try {
     const live = await window.CortexAnalysis.fetchLiveReport();
-    if (seq !== liveReportSeq) return; // superseded by a newer analysis
-    const esc = escapeDashboardText;
-    const cite = r => `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)}, searched live)`;
-    const idxHtml = (live.index_by_index || []).map(s => `
-      <article class="live-report-index">
-        <h4>${esc(s.index)} — ${esc(s.name || '')}: ${s.score ?? '—'}/100 (${esc(s.label || '')})</h4>
-        <p>${esc(s.narrative)}</p>
-        ${s.warnings?.length ? `<p><strong>Warnings:</strong> ${s.warnings.map(esc).join(' ')}</p>` : ''}
-        ${s.suggestions?.length ? `<p><strong>Suggestions:</strong></p><ul class="insight-list">${s.suggestions.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
-        <p class="tab-sub">Live query: “${esc(s.search?.query || '')}” · Sources: ${(s.search?.results || []).map(cite).join(' · ') || 'none returned this run'}</p>
-      </article>`).join('');
-    const planHtml = `<table class="detail-table"><thead><tr><th>Stakeholder</th><th>Horizon</th><th>What to do</th><th>How</th></tr></thead><tbody>${
-      (live.master_plan?.stakeholders || []).map(r => `<tr><td>${esc(r.stakeholder)}</td><td>${esc(r.horizon)}</td><td>${esc(r.what)}</td><td>${esc(r.how)}</td></tr>`).join('')
-    }</tbody></table>`;
-    const caseHtml = (live.global_case_studies || []).map((c, i) => `
-      <article class="live-report-case">
-        <h4>#${i + 1} — ${esc(c.title || 'No live source this run')} (matches ${esc(c.index)}${c.matched_bottleneck ? ', bottleneck ' + esc(c.matched_bottleneck) : ''})</h4>
-        ${c.url ? `<p><strong>Exact problem:</strong> ${esc(c.exact_problem)}</p>
-        <p><strong>How they detected it:</strong> ${esc(c.how_detected)}</p>
-        <p><strong>How they planned to solve it:</strong> ${esc(c.how_planned)}</p>
-        <p><strong>Planning timeline:</strong> ${esc(c.timeline)}</p>
-        <p><strong>Measurable result:</strong> ${esc(c.measurable_result)}</p>
-        <p class="tab-sub">Source: ${cite(c)}</p>` : `<p>${esc(c.note || '')}</p>`}
-      </article>`).join('');
-    el.innerHTML = `<h3 class="tab-heading">Index-by-Index Analysis, Master Plan &amp; Global Case Studies</h3>
-      <p>${esc(live.summary)}</p>
-      <h3 class="tab-heading">A. Index-by-Index Breakdown</h3>${idxHtml}
-      <h3 class="tab-heading">B. Overall Strategic Master Plan</h3>${planHtml}
-      <h3 class="tab-heading">C. Global Real-World Case Studies (Live Internet Search)</h3>${caseHtml}
-      <p class="tab-sub">${esc(live.method)}</p>`;
+    if (seq !== liveReportSeq) return;
+    liveReportData = live; liveReportState = 'ready';
   } catch (e) {
     if (seq !== liveReportSeq) return;
-    el.innerHTML = '<h3 class="tab-heading">Live Analysis Report</h3><p class="tab-sub">Live report unavailable: ' +
-      escapeDashboardText(e.message) + ' Scores above are unaffected; re-run analysis to search again.</p>';
+    liveReportState = 'error'; liveReportError = e.message;
   }
+  refreshOpenIndexTab();
+}
+
+function refreshOpenIndexTab() {
+  const modal = document.getElementById('indexDetailModal');
+  if (!modal || modal.classList.contains('hidden') || !currentIndexDetail) return;
+  const active = document.querySelector('.index-tab.active')?.dataset.tab;
+  if (['analysis', 'planning', 'caseStudy', 'suggestions', 'warnings'].includes(active)) switchIndexTab(active);
+}
+
+function ensureIndexReportTabs() {
+  const first = document.querySelector('.index-tab');
+  if (!first || document.querySelector('.index-tab[data-tab="analysis"]')) return;
+  const bar = first.parentElement;
+  [['analysis', 'Analysis Report'], ['planning', 'Planning'], ['caseStudy', 'Case Study']]
+    .forEach(([tab, label]) => {
+      const b = document.createElement('button');
+      b.className = 'index-tab'; b.dataset.tab = tab; b.type = 'button';
+      b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', 'false');
+      b.textContent = label; bar.appendChild(b);
+    });
+}
+
+function liveSectionForCurrentIndex() {
+  const key = currentIndexDetail?.key;
+  if (!key || key === 'HWI' || !liveReportData) return null;
+  return (liveReportData.index_by_index || []).find(s => s.index === key) || null;
+}
+function liveCaseForCurrentIndex() {
+  const key = currentIndexDetail?.key;
+  if (!key || !liveReportData) return null;
+  return (liveReportData.global_case_studies || []).find(c => c.index === key) || null;
+}
+function liveReportLoadingHtml(title) {
+  if (liveReportState === 'error')
+    return `<h3 class="tab-heading">${title}</h3><p class="tab-sub">The live search could not be completed (${escapeDashboardText(liveReportError)}). Scores are unaffected — re-run the analysis and this tab will search the internet again, fresh.</p>`;
+  return `<h3 class="tab-heading">${title}</h3><p class="tab-sub">Searching the internet live for this place and these scores — fresh sources every run, nothing cached. This tab fills in as soon as the search returns…</p>`;
+}
+function liveSourcesHtml(sec) {
+  const esc = escapeDashboardText;
+  const results = sec?.search?.results || [];
+  if (!results.length) return '<p class="tab-sub">No live source returned for this index in this run; nothing has been invented to fill the gap.</p>';
+  return `<h4 class="sub-heading">Sources searched live for this run</h4>
+    <p class="tab-sub">Query: “${esc(sec.search.query || '')}”</p>
+    <ul class="insight-list">${results.map(r => `<li><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)})</li>`).join('')}</ul>`;
+}
+
+function renderIndexAnalysisTab() {
+  const key = currentIndexDetail?.key;
+  if (liveReportState === 'loading' || liveReportState === 'error') return liveReportLoadingHtml('Analysis Report');
+  if (!liveReportData) return '<h3 class="tab-heading">Analysis Report</h3><p class="tab-sub">Run an analysis first — this tab then writes the natural-language report for this index from a fresh live internet search.</p>';
+  const esc = escapeDashboardText;
+  if (key === 'HWI') {
+    const h = liveReportData.hwi || {};
+    const ranked = [...(liveReportData.index_by_index || [])].filter(s => s.score != null).sort((a, b) => a.score - b.score);
+    return `<h3 class="tab-heading">Overall Analysis — Human Wellbeing Index</h3>
+      <p>${esc(liveReportData.summary)}</p>
+      <p>The overall score is <strong>${h.score ?? '—'}/100 (${esc(h.label || '')})</strong>${h.weight_coverage_pct != null ? `, calculated from ${h.weight_coverage_pct}% of the index weight${h.missing_indices?.length ? ' — ' + h.missing_indices.join(', ') + ' unavailable and excluded, with the remaining weights renormalised' : ''}` : ''}.</p>
+      ${ranked.length ? `<p>Attention belongs first to ${ranked.slice(0, 3).map(s => `<strong>${esc(s.index)}</strong> (${s.score}/100)`).join(', ')}; the strongest ground is ${ranked.slice(-3).map(s => `<strong>${esc(s.index)}</strong> (${s.score}/100)`).join(', ')}. Open each index tab for its own analysis, warnings, suggestions, planning and case study.</p>` : ''}
+      <p class="tab-sub">${esc(liveReportData.method)}</p>`;
+  }
+  const sec = liveSectionForCurrentIndex();
+  if (!sec) return '<h3 class="tab-heading">Analysis Report</h3><p class="tab-sub">This index was not part of the latest live report. Re-run the analysis to search again.</p>';
+  return `<h3 class="tab-heading">Analysis Report — ${esc(sec.index)} ${esc(sec.name || '')}</h3>
+    <p>${esc(sec.narrative)}</p>
+    ${sec.best && sec.worst ? `<p>In short: <strong>${esc(sec.best.name)}</strong> is carrying this index at ${sec.best.score}/100, while <strong>${esc(sec.worst.name)}</strong> at ${sec.worst.score}/100 is holding it back. Closing that gap is where the next points come from.</p>` : ''}
+    ${sec.warnings?.length ? `<h4 class="sub-heading">Warnings</h4><ul class="insight-list">${sec.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}
+    ${sec.suggestions?.length ? `<h4 class="sub-heading">Suggestions</h4><ul class="insight-list">${sec.suggestions.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+    ${liveSourcesHtml(sec)}`;
+}
+
+function renderIndexPlanningTab() {
+  const key = currentIndexDetail?.key;
+  if (liveReportState === 'loading' || liveReportState === 'error') return liveReportLoadingHtml('Planning');
+  if (!liveReportData) return '<h3 class="tab-heading">Planning</h3><p class="tab-sub">Run an analysis first — planning for this index is written from that run\'s scores and a fresh live search.</p>';
+  const esc = escapeDashboardText;
+  if (key === 'HWI') {
+    const rows = (liveReportData.master_plan?.stakeholders || []).map(r =>
+      `<tr><td>${esc(r.stakeholder)}</td><td>${esc(r.horizon)}</td><td>${esc(r.what)}</td><td>${esc(r.how)}</td></tr>`).join('');
+    const src = liveReportData.master_plan?.search?.results || [];
+    return `<h3 class="tab-heading">Overall Strategic Master Plan</h3>
+      <p>${esc(liveReportData.summary)}</p>
+      <div class="detail-table-wrap"><table class="detail-table">
+        <thead><tr><th>Stakeholder</th><th>Horizon</th><th>What to do</th><th>How</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+      ${src.length ? `<h4 class="sub-heading">Sources searched live for this run</h4><ul class="insight-list">${src.map(r => `<li><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a> (${esc(r.provider)})</li>`).join('')}</ul>` : ''}`;
+  }
+  const sec = liveSectionForCurrentIndex();
+  const cs = liveCaseForCurrentIndex();
+  if (!sec) return '<h3 class="tab-heading">Planning</h3><p class="tab-sub">This index was not part of the latest live report. Re-run the analysis to search again.</p>';
+  const sug = sec.suggestions || [];
+  return `<h3 class="tab-heading">Planning — ${esc(sec.index)}</h3>
+    <p>${esc(sec.index)} stands at ${sec.score ?? '—'}/100 (${esc(sec.label || '')})${sec.worst ? `, held back most by ${esc(sec.worst.name)} (${sec.worst.score}/100)` : ''}. The plan below is sequenced for this place from this run's evidence.</p>
+    <h4 class="sub-heading">Immediate actions</h4>
+    <ul class="insight-list">${(sug.slice(0, 2).length ? sug.slice(0, 2) : ['Verify the bottleneck on the ground with residents and service providers before committing capital.']).map(x => `<li>${esc(x)}</li>`).join('')}</ul>
+    <h4 class="sub-heading">Short-term plan</h4>
+    <ul class="insight-list">${(sug.slice(2).length ? sug.slice(2) : sug.slice(0, 1)).map(x => `<li>${esc(x)}</li>`).join('') || '<li>Re-measure after the immediate actions and compare against this baseline.</li>'}</ul>
+    <h4 class="sub-heading">Long-term direction</h4>
+    <p>${cs?.how_planned ? esc(cs.how_planned) : `Keep ${esc(sec.index)} on the municipal monitoring cycle, re-running this analysis each season so progress is measured against the same baseline.`}</p>
+    ${liveSourcesHtml(sec)}`;
+}
+
+function renderIndexCaseStudyTab() {
+  const key = currentIndexDetail?.key;
+  if (liveReportState === 'loading' || liveReportState === 'error') return liveReportLoadingHtml('Case Study');
+  if (!liveReportData) return '<h3 class="tab-heading">Case Study</h3><p class="tab-sub">Run an analysis first — a global case study matched to this index is searched live at that moment.</p>';
+  const esc = escapeDashboardText;
+  if (key === 'HWI') {
+    const cases = liveReportData.global_case_studies || [];
+    return `<h3 class="tab-heading">Global Case Studies — Overview</h3>
+      <p>One live-searched case study was matched to each index in this run. Open an index tab's Case Study for the full story.</p>
+      <ul class="insight-list">${cases.map(c => `<li><strong>${esc(c.index)}</strong>${c.matched_bottleneck ? ' (' + esc(c.matched_bottleneck) + ')' : ''}: ${c.url ? `<a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a> (${esc(c.provider)})` : esc(c.note || 'No live source this run.')}</li>`).join('')}</ul>`;
+  }
+  const c = liveCaseForCurrentIndex();
+  if (!c) return '<h3 class="tab-heading">Case Study</h3><p class="tab-sub">No case study was matched to this index in the latest run. Re-run the analysis to search again.</p>';
+  if (!c.url) return `<h3 class="tab-heading">Case Study — ${esc(c.index)}</h3><p>${esc(c.note || 'No relevant live source returned this run; no case study invented.')}</p>`;
+  return `<h3 class="tab-heading">Case Study — ${esc(c.index)}${c.matched_bottleneck ? ' · ' + esc(c.matched_bottleneck) : ''}</h3>
+    <p><strong>${esc(c.title)}</strong> — found by live search for this run and matched to this index's bottleneck.</p>
+    <p><strong>The exact problem:</strong> ${esc(c.exact_problem)}</p>
+    <p><strong>How they detected it:</strong> ${esc(c.how_detected)}</p>
+    <p><strong>How they planned to solve it:</strong> ${esc(c.how_planned)}</p>
+    <p><strong>Planning timeline:</strong> ${esc(c.timeline)}</p>
+    <p><strong>Measurable result:</strong> ${esc(c.measurable_result)}</p>
+    <p class="tab-sub">Source: <a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.title)}</a> (${esc(c.provider)}, searched live)</p>`;
 }
