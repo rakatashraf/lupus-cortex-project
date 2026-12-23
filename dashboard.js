@@ -289,8 +289,9 @@ function renderDashboardFromAnalysis(report) {
   appState.healthData = { indices, overall_score: Number.isFinite(overallScore) ? overallScore : null, overall: Number.isFinite(overallScore) ? report.overall : null, location: report.location, timestamp: report.time?.analyzed_at, data_quality: report.data_quality, hwi: Number.isFinite(hwiScore) ? report.hwi : null };
   setBackendHistory(report.history);
   selectedTrendKeys = null;
-  renderDashboard(appState.healthData);
+  trendsIndexSelected = null;
   currentReport = report;
+  renderDashboard(appState.healthData);
   renderTrendsSection(report);
   resetLiveReportForAnalysis(report); // no upfront search: per-index, on tab open
 }
@@ -990,34 +991,106 @@ function wireRadarModeButtons(indices) {
 }
 
 // ============================================================
-// HISTORICAL TRENDS — selectable indices + clickable insights
+// HISTORICAL TRENDS — selectable series, range filter, insights
+// ------------------------------------------------------------
+// Data contract (backend report.history):
+//   { timestamps, indices: {AQHI: [...], ...}, hwi, overall,
+//     components: {<component id>: [...]}, source, note,
+//     dynamic_components: [...], held_static_components: [...] }
+// Series may also be { values, timestamps } objects. Missing
+// points arrive as null and stay null (a gap in the line) — the
+// frontend never invents a value, a date, or a history.
+// One range selection (7 / 30 / 90 days / All) and one series
+// selection drive BOTH the dashboard line chart and the detailed
+// index + component charts below, so they can never disagree.
 // ============================================================
 const TREND_COLORS = [
   '#38bdf8', '#22c55e', '#fbbf24', '#a78bfa', '#f87171',
   '#34d399', '#f472b6', '#60a5fa', '#facc15',
 ];
+const TREND_RANGES = [
+  { days: 7, label: '7 days' },
+  { days: 30, label: '30 days' },
+  { days: 90, label: '90 days' },
+  { days: null, label: 'All' },
+];
+const TREND_AGGREGATES = {
+  OVERALL: { label: 'Overall', name: 'Overall Score (all 9 indices)', color: '#f8fafc' },
+  HWI: { label: 'HWI', name: 'Human Wellbeing Index (6 wellbeing indices)', color: '#fb923c' },
+};
+const TREND_DEFAULT_KEYS = ['OVERALL', 'HWI', 'AQHI'];
 
-// Persist generated historical series across rerenders / toggles
-let historicalSeries = null;       // { [key]: number[] }, returned by the backend
+// Persist backend historical series across rerenders / toggles
+let historicalSeries = null;       // { [key]: (number|null)[] } incl. OVERALL/HWI
 let historicalTimestamps = {};     // { [key]: ISO timestamp[] }
-let historicalCompSeries = null;   // { [component key]: number[] }, returned by the backend
+let historicalCompSeries = null;   // { [component key]: (number|null)[] }
 let historicalCompTimestamps = {}; // { [component key]: ISO timestamp[] }
-let selectedTrendKeys = null;      // Set<string>
-let selectedTrendDays = 15;
+let historicalMeta = { source: null, note: null, dynamicComponents: [], heldStaticComponents: [] };
+let selectedTrendKeys = null;      // Set<string>, shared by both index charts
+let trendsIndexSelected = null;    // alias of selectedTrendKeys (same Set)
+let selectedTrendDays = 30;        // 7 | 30 | 90 | null (= All)
 let currentReport = null;          // last full model report, for the trends section
+let lastTrendIndices = null;       // last indices object given to the main chart
+let trendsCompSelected = null;     // component key shown in the component chart
 
-/* Parse one history series, which may be a plain array of values or an
- * object { values, timestamps }. A top-level shared timestamps array is
- * used when the series carries none. Returns null when the series has no
- * usable numeric values. */
+function trendRangeLabel(days) {
+  const d = days === undefined ? selectedTrendDays : days;
+  return d == null ? 'All history' : 'Last ' + d + ' days';
+}
+function fmtTrendScore(value) {
+  if (!Number.isFinite(Number(value)) || value == null) return '—';
+  const rounded = Math.round(Number(value) * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+function formatChange(change) {
+  if (change == null || !Number.isFinite(Number(change))) return '—';
+  const rounded = Math.round(Number(change) * 10) / 10;
+  return (rounded >= 0 ? '+' : '') + (Number.isInteger(rounded) ? rounded : rounded.toFixed(1));
+}
+function trendDateLabel(ts) {
+  if (ts == null || ts === '') return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return String(ts);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+function trendShortDateLabel(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return String(ts == null ? '' : ts);
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+/* Parse one history series: a plain array of values (null = missing
+ * point, kept as a gap), an array of {timestamp, value|score}
+ * points, or an object { values, timestamps }. A top-level shared
+ * timestamps array is used when the series carries none. Returns
+ * null when there is no usable numeric value at all. */
 function parseHistorySeries(series, sharedTimestamps) {
-  const values = Array.isArray(series) ? series : series?.values;
-  const timestamps = Array.isArray(series?.timestamps) ? series.timestamps : (sharedTimestamps || []);
+  let values = Array.isArray(series) ? series : series?.values;
+  let timestamps = Array.isArray(series?.timestamps) ? series.timestamps.slice() : null;
   if (!Array.isArray(values) || !values.length) return null;
-  const numeric = values.map(Number);
-  if (!numeric.every(Number.isFinite)) return null;
-  if (timestamps.length && timestamps.length !== numeric.length) return { values: numeric, timestamps: numeric.map((_, index) => String(index)) };
-  return { values: numeric, timestamps: timestamps.length ? timestamps : numeric.map((_, index) => String(index)) };
+  if (values.length && values[0] && typeof values[0] === 'object') {
+    timestamps = values.map(p => p.timestamp ?? p.date ?? p.time ?? null);
+    values = values.map(p => p.value ?? p.score ?? null);
+  }
+  const numeric = values.map(v => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v)));
+  if (!numeric.some(v => v != null)) return null;
+  if (!timestamps || !timestamps.length) timestamps = Array.isArray(sharedTimestamps) ? sharedTimestamps.slice() : [];
+  if (timestamps.length !== numeric.length) {
+    // Pair what can be paired; never fabricate the missing dates.
+    const n = Math.min(timestamps.length, numeric.length);
+    if (!n) return { values: numeric, timestamps: numeric.map(() => null) };
+    return { values: numeric.slice(0, n), timestamps: timestamps.slice(0, n) };
+  }
+  return { values: numeric, timestamps };
+}
+
+function normalizeComponentList(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map(item => {
+    if (item == null) return null;
+    if (typeof item === 'object') return item.canonicalId || item.id || item.key || item.name || null;
+    return String(item);
+  }).filter(Boolean);
 }
 
 function setBackendHistory(history) {
@@ -1026,18 +1099,25 @@ function setBackendHistory(history) {
   historicalCompSeries = {};
   historicalCompTimestamps = {};
   const h = history || {};
+  historicalMeta = {
+    source: h.source ? String(h.source) : null,
+    note: h.note ? String(h.note) : null,
+    dynamicComponents: normalizeComponentList(h.dynamic_components),
+    heldStaticComponents: normalizeComponentList(h.held_static_components),
+  };
   const sharedTs = Array.isArray(h.timestamps) ? h.timestamps : [];
-  Object.entries(h.indices || {}).forEach(([key, series]) => {
+  const put = (key, series) => {
     const parsed = parseHistorySeries(series, sharedTs);
     if (!parsed) return;
     historicalSeries[key] = parsed.values;
     historicalTimestamps[key] = parsed.timestamps;
+  };
+  Object.entries(h.indices || {}).forEach(([key, series]) => {
+    put(key, series);
   });
-  const hwiParsed = parseHistorySeries(h.hwi, sharedTs);
-  if (hwiParsed) {
-    historicalSeries.HWI = hwiParsed.values;
-    historicalTimestamps.HWI = hwiParsed.timestamps;
-  }
+  if (h.hwi != null) put('HWI', h.hwi);
+  if (h.overall != null) put('OVERALL', h.overall);
+  else if (h.overall_score != null && Array.isArray(h.overall_score)) put('OVERALL', h.overall_score);
   Object.entries(h.components || {}).forEach(([key, series]) => {
     const parsed = parseHistorySeries(series, sharedTs);
     if (!parsed) return;
@@ -1046,14 +1126,359 @@ function setBackendHistory(history) {
   });
 }
 
-function filteredTrendSeries(key) {
-  const values = historicalSeries?.[key] || [];
-  const timestamps = historicalTimestamps?.[key] || [];
-  if (!timestamps.length || !timestamps.every(item => Number.isFinite(Date.parse(item)))) return { values, timestamps };
-  const latest = Math.max(...timestamps.map(item => Date.parse(item)));
-  const cutoff = latest - selectedTrendDays * 86400000;
-  const selected = values.map((value, index) => ({ value, timestamp: timestamps[index] })).filter(item => Date.parse(item.timestamp) >= cutoff);
-  return { values: selected.map(item => item.value), timestamps: selected.map(item => item.timestamp) };
+/* Ordered, plottable series keys: Overall and HWI first, then the
+ * 9 indices in dashboard order, then anything else the backend
+ * returned. Only series with at least one real point qualify. */
+function trendSeriesKeys() {
+  const has = k => Array.isArray(historicalSeries?.[k]) && historicalSeries[k].some(v => v != null);
+  const ordered = ['OVERALL', 'HWI', ...urbanIndices.map(d => d.key)].filter(has);
+  Object.keys(historicalSeries || {}).forEach(k => { if (has(k) && !ordered.includes(k)) ordered.push(k); });
+  return ordered;
+}
+function trendSeriesName(key, indices) {
+  if (TREND_AGGREGATES[key]) return TREND_AGGREGATES[key].name;
+  return indices?.[key]?.name || urbanIndices.find(d => d.key === key)?.name || key;
+}
+function trendSeriesLabel(key) {
+  return TREND_AGGREGATES[key]?.label || key;
+}
+function trendSeriesColor(key) {
+  if (TREND_AGGREGATES[key]) return TREND_AGGREGATES[key].color;
+  const i = urbanIndices.findIndex(d => d.key === key);
+  return TREND_COLORS[(i >= 0 ? i : trendSeriesKeys().indexOf(key)) % TREND_COLORS.length] || '#38bdf8';
+}
+function ensureTrendSelection() {
+  const available = trendSeriesKeys();
+  if (selectedTrendKeys) {
+    selectedTrendKeys.forEach(k => { if (!available.includes(k)) selectedTrendKeys.delete(k); });
+  }
+  if (!selectedTrendKeys || !selectedTrendKeys.size) {
+    const defaults = TREND_DEFAULT_KEYS.filter(k => available.includes(k));
+    selectedTrendKeys = new Set(defaults.length ? defaults : available.slice(0, 3));
+  }
+  trendsIndexSelected = selectedTrendKeys;
+  return available;
+}
+
+/* Latest history timestamp across every returned series, so all
+ * charts share one range window anchored to the same day. */
+function historicalLatestMs() {
+  let latest = null;
+  [historicalTimestamps, historicalCompTimestamps].forEach(map => {
+    Object.values(map || {}).forEach(list => (list || []).forEach(t => {
+      const ms = Date.parse(t);
+      if (Number.isFinite(ms) && (latest == null || ms > latest)) latest = ms;
+    }));
+  });
+  return latest;
+}
+
+/* Pure range filter. `days` = 7/30/90 keeps points from the last
+ * `days` calendar days ending at the anchor (inclusive, so daily
+ * data yields at most `days` points); null = All. Undated series
+ * cannot be range-filtered and are returned whole, flagged. */
+function filterSeriesByRange(values, timestamps, days, anchorMs) {
+  const vals = Array.isArray(values) ? values : [];
+  const ts = Array.isArray(timestamps) ? timestamps : [];
+  if (days == null) return { values: vals.slice(), timestamps: ts.slice(), rangeApplied: true };
+  const parsed = ts.map(t => Date.parse(t));
+  if (!parsed.some(Number.isFinite)) return { values: vals.slice(), timestamps: ts.slice(), rangeApplied: false };
+  const anchor = Number.isFinite(anchorMs) ? anchorMs : Math.max(...parsed.filter(Number.isFinite));
+  const cutoff = anchor - (days - 1) * 86400000;
+  const kept = vals.map((value, i) => ({ value, timestamp: ts[i], ms: parsed[i] }))
+    .filter(item => Number.isFinite(item.ms) && item.ms >= cutoff && item.ms <= anchor);
+  return { values: kept.map(i => i.value), timestamps: kept.map(i => i.timestamp), rangeApplied: true };
+}
+function filteredTrendSeries(key, days) {
+  return filterSeriesByRange(historicalSeries?.[key] || [], historicalTimestamps?.[key] || [],
+    days === undefined ? selectedTrendDays : days, historicalLatestMs());
+}
+function filteredCompSeries(series, days) {
+  if (!series) return { values: [], timestamps: [], rangeApplied: true };
+  return filterSeriesByRange(series.values, series.timestamps,
+    days === undefined ? selectedTrendDays : days, historicalLatestMs());
+}
+
+/* Pure KPI summary over exactly the points handed in (the selected
+ * range) — latest, average, min, max, first→last change. */
+function computeRangeKpis(values) {
+  const finite = (values || []).filter(v => v != null && Number.isFinite(Number(v))).map(Number);
+  if (!finite.length) return null;
+  const first = finite[0];
+  const latest = finite[finite.length - 1];
+  return {
+    count: finite.length,
+    first,
+    latest,
+    average: finite.reduce((a, b) => a + b, 0) / finite.length,
+    min: Math.min(...finite),
+    max: Math.max(...finite),
+    change: finite.length > 1 ? latest - first : null,
+  };
+}
+function historyChange(series) {
+  const finite = (series || []).filter(v => v != null && Number.isFinite(Number(v)));
+  if (finite.length < 2) return null;
+  return finite[finite.length - 1] - finite[finite.length - 2];
+}
+
+/* Which components move over time vs are held at their latest
+ * value across the window, per the backend's own labelling. */
+function componentHistoryKind(candidates) {
+  const names = (candidates || []).filter(Boolean).map(String);
+  if (names.some(n => historicalMeta.heldStaticComponents.includes(n))) return 'held-static';
+  if (names.some(n => historicalMeta.dynamicComponents.includes(n))) return 'dynamic';
+  return null;
+}
+function historyCoverageNote(seriesMap, tsMap) {
+  const keys = Object.keys(seriesMap || {}).filter(k => (seriesMap[k] || []).some(v => v != null));
+  if (!keys.length) return 'No historical series was returned by the model.';
+  const uniqueTs = new Set();
+  keys.forEach(k => (tsMap[k] || []).forEach(t => { if (Number.isFinite(Date.parse(t))) uniqueTs.add(t); }));
+  if (!uniqueTs.size) return keys.length + ' historical series, as returned by the model (no dates returned).';
+  const sorted = Array.from(uniqueTs).sort((a, b) => Date.parse(a) - Date.parse(b));
+  return 'History covers ' + trendDateLabel(sorted[0]) + ' → ' + trendDateLabel(sorted[sorted.length - 1]) +
+    ' (' + sorted.length + ' date' + (sorted.length === 1 ? '' : 's') + ', ' + keys.length + ' series).';
+}
+/* Plain-language source + coverage note shown above every trend
+ * chart, so a flat held-static line is never read as measured
+ * stability and the selected window is always explicit. */
+function historySourceNote() {
+  const parts = [];
+  if (historicalMeta.source) parts.push('Source: ' + historicalMeta.source + '.');
+  if (historicalMeta.note) parts.push(historicalMeta.note.endsWith('.') ? historicalMeta.note : historicalMeta.note + '.');
+  parts.push(historyCoverageNote(historicalSeries, historicalTimestamps));
+  const dyn = historicalMeta.dynamicComponents;
+  const held = historicalMeta.heldStaticComponents;
+  if (dyn.length) parts.push('Dynamic components (recomputed for each date): ' + dyn.join(', ') + '.');
+  if (held.length) parts.push('Held static (latest value carried across the window — flat by construction, not measured change): ' + held.join(', ') + '.');
+  if (!dyn.length && !held.length) parts.push('The backend did not label which components are dynamic vs held static for this history.');
+  const latest = historicalLatestMs();
+  parts.push('Showing: ' + trendRangeLabel() + (selectedTrendDays != null && latest != null
+    ? ' ending ' + trendDateLabel(new Date(latest).toISOString()) + '.' : '.'));
+  return parts.join(' ');
+}
+function trendEmptyStateHtml(title, detail) {
+  return '<div class="analysis-empty-state"><span>Historical trends</span><h3>' + escapeDashboardText(title) + '</h3><p>' +
+    escapeDashboardText(detail) + '</p><p>Nothing is plotted until the model returns history — re-run the analysis for this place, or check that the backend is reachable, then try again.</p></div>';
+}
+
+// ---- Shared range controls (7 / 30 / 90 / All), synced everywhere ----
+function trendRangeButtonsHtml() {
+  return TREND_RANGES.map(r => {
+    const active = r.days === selectedTrendDays;
+    return '<button type="button" class="trend-chip trend-range-btn' + (active ? ' active' : '') +
+      '" data-trend-days="' + (r.days == null ? 'all' : r.days) + '" aria-pressed="' + active + '">' + r.label + '</button>';
+  }).join('');
+}
+function syncTrendRangeButtons() {
+  document.querySelectorAll('[data-trend-days]').forEach(button => {
+    const days = button.dataset.trendDays === 'all' ? null : Number(button.dataset.trendDays);
+    const active = days === selectedTrendDays;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+function setTrendRange(raw) {
+  selectedTrendDays = raw === 'all' || raw == null ? null : Number(raw);
+  if (selectedTrendDays != null && !TREND_RANGES.some(r => r.days === selectedTrendDays)) selectedTrendDays = 30;
+  syncTrendRangeButtons();
+  redrawAllTrendCharts();
+}
+function wireTrendRangeButtons() {
+  document.querySelectorAll('[data-trend-days]').forEach(button => {
+    button.onclick = () => setTrendRange(button.dataset.trendDays);
+  });
+  syncTrendRangeButtons();
+}
+/* Normalise any pre-existing static range buttons in the page to
+ * 7/30/90/All, and add a synced control set above each trend chart
+ * that does not already have one. Idempotent. */
+function ensureTrendRangeControls() {
+  const existing = Array.from(document.querySelectorAll('[data-trend-days]'));
+  const parents = [];
+  existing.forEach(b => { if (b.parentElement && !parents.includes(b.parentElement)) parents.push(b.parentElement); });
+  parents.forEach(parent => {
+    if (parent.dataset.trendRangeControls) return;
+    const first = parent.querySelector('[data-trend-days]');
+    const holder = document.createElement('div');
+    holder.className = 'trend-range-controls';
+    holder.dataset.trendRangeControls = '1';
+    holder.setAttribute('role', 'group');
+    holder.setAttribute('aria-label', 'Historical trend range');
+    holder.innerHTML = trendRangeButtonsHtml();
+    parent.insertBefore(holder, first);
+    Array.from(parent.querySelectorAll(':scope > [data-trend-days]')).forEach(b => b.remove());
+  });
+  ['trendIndexSelector', 'lxTrendsIndexSelector', 'lxTrendsCompSelect'].forEach(id => {
+    const anchor = document.getElementById(id);
+    const parent = anchor?.parentElement;
+    if (!parent || parent.querySelector('[data-trend-range-controls]')) return;
+    const holder = document.createElement('div');
+    holder.className = 'trend-range-controls';
+    holder.dataset.trendRangeControls = '1';
+    holder.setAttribute('role', 'group');
+    holder.setAttribute('aria-label', 'Historical trend range');
+    holder.innerHTML = trendRangeButtonsHtml();
+    parent.insertBefore(holder, anchor);
+  });
+  // Source/coverage note above the main chart (detailed section has its own).
+  const selector = document.getElementById('trendIndexSelector');
+  if (selector?.parentElement && !document.getElementById('trendHistoryNote')) {
+    const note = document.createElement('p');
+    note.id = 'trendHistoryNote';
+    note.className = 'tab-sub trend-history-note';
+    selector.parentElement.insertBefore(note, selector);
+  }
+  wireTrendRangeButtons();
+}
+function updateTrendNotes() {
+  const text = historySourceNote();
+  ['trendHistoryNote', 'lxTrendsIndexNote'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = trendSeriesKeys().length ? text
+      : 'The model did not return historical series for this analysis. Re-run the analysis, or check the backend connection, then try again.';
+  });
+}
+function redrawAllTrendCharts() {
+  updateTrendNotes();
+  const line = document.getElementById('lineChart');
+  if (line && lastTrendIndices) drawTrendChart(line, lastTrendIndices);
+  if (currentReport) {
+    drawTrendsIndexChart(currentReport);
+    drawTrendsCompChart(currentReport);
+  }
+}
+function toggleTrendKey(key) {
+  ensureTrendSelection();
+  if (selectedTrendKeys.has(key)) {
+    if (selectedTrendKeys.size <= 1) return; // keep at least one line
+    selectedTrendKeys.delete(key);
+  } else {
+    selectedTrendKeys.add(key);
+  }
+  trendsIndexSelected = selectedTrendKeys;
+  renderTrendSelector(lastTrendIndices || {});
+  renderTrendsIndexSelector();
+  redrawAllTrendCharts();
+}
+
+/* Align selected series on the union of their (filtered) dates so
+ * lines share one honest x-axis; a series with no point on a date
+ * gets a gap there, never an interpolated value. */
+function alignTrendSeries(keys) {
+  const perKey = {};
+  const union = [];
+  keys.forEach(key => {
+    const filtered = filteredTrendSeries(key);
+    perKey[key] = filtered;
+    filtered.timestamps.forEach(t => { if (t != null && !union.includes(t)) union.push(t); });
+  });
+  union.sort((a, b) => (Date.parse(a) || 0) - (Date.parse(b) || 0));
+  const aligned = {};
+  keys.forEach(key => {
+    const byTs = new Map(perKey[key].timestamps.map((t, i) => [t, perKey[key].values[i]]));
+    aligned[key] = union.length
+      ? union.map(t => (byTs.has(t) ? byTs.get(t) : null))
+      : perKey[key].values.slice();
+  });
+  return { timestamps: union, aligned, perKey };
+}
+function trendTooltipCallbacks(indices, timestamps, hint) {
+  return {
+    title: items => {
+      const ts = timestamps[items[0]?.dataIndex];
+      return ts ? trendDateLabel(ts) : (items[0]?.label || '');
+    },
+    label: c => {
+      const key = c.dataset.trendKey || c.dataset.label;
+      return ' ' + trendSeriesLabel(key) + ' — ' + trendSeriesName(key, indices) + ': ' + fmtTrendScore(c.parsed.y) + ' / 100';
+    },
+    afterLabel: c => {
+      const values = c.dataset.data || [];
+      let prev = null;
+      let prevIndex = -1;
+      for (let i = c.dataIndex - 1; i >= 0; i--) {
+        if (values[i] != null && Number.isFinite(Number(values[i]))) { prev = Number(values[i]); prevIndex = i; break; }
+      }
+      if (prev == null) return ' First point in the selected range';
+      const when = timestamps[prevIndex] ? ' (' + trendDateLabel(timestamps[prevIndex]) + ')' : '';
+      return ' ' + formatChange(Number(c.parsed.y) - prev) + ' pts vs previous point' + when;
+    },
+    afterBody: hint ? () => hint : undefined,
+  };
+}
+function trendChartOptions(indices, timestamps, extra) {
+  const opts = extra || {};
+  return {
+    responsive: true,
+    maintainAspectRatio: true,
+    interaction: { mode: 'nearest', intersect: false },
+    onClick: opts.onClick,
+    onHover: opts.onHover,
+    scales: {
+      y: {
+        min: 0,
+        max: 100,
+        title: { display: true, text: opts.yTitle || 'Score (0–100)', color: '#9ca3af' },
+        ticks: { color: '#9ca3af', stepSize: 20 },
+        grid: { color: 'rgba(148, 163, 184, 0.10)' },
+        border: { color: 'rgba(148, 163, 184, 0.2)' },
+      },
+      x: {
+        title: { display: true, text: 'Date', color: '#9ca3af' },
+        ticks: { color: '#9ca3af', font: { size: 11, weight: '600' }, autoSkip: true, maxTicksLimit: 8, maxRotation: 0 },
+        grid: { display: false },
+        border: { color: 'rgba(148, 163, 184, 0.2)' },
+      },
+    },
+    plugins: {
+      legend: {
+        display: true,
+        position: 'bottom',
+        labels: {
+          color: '#e5e7eb',
+          usePointStyle: true,
+          padding: 14,
+          font: { size: 12 },
+          filter: item => !/ target$/.test(item.text || ''),
+        },
+        // Chips/selectors own the selection; legend clicks must not
+        // hide a line behind their back.
+        onClick: () => {},
+      },
+      tooltip: {
+        backgroundColor: 'rgba(5,8,22,0.95)',
+        borderColor: 'rgba(56,189,248,0.4)',
+        borderWidth: 1,
+        padding: 12,
+        titleFont: { size: 13, weight: '700' },
+        titleColor: '#7dd3fc',
+        filter: item => !/ target$/.test(item.dataset.label || ''),
+        callbacks: trendTooltipCallbacks(indices, timestamps, opts.tooltipHint),
+      },
+    },
+  };
+}
+function trendDataset(key, values, indices, single) {
+  const color = trendSeriesColor(key);
+  const points = values.filter(v => v != null).length;
+  return {
+    label: trendSeriesLabel(key),
+    trendKey: key,
+    data: values,
+    borderColor: color,
+    backgroundColor: color + '33',
+    borderWidth: key === 'OVERALL' || key === 'HWI' ? 3 : (single ? 3 : 2.5),
+    tension: 0.35,
+    spanGaps: false,
+    pointRadius: points > 60 ? 0 : (points > 30 ? 2 : 3),
+    pointHoverRadius: 7,
+    pointBackgroundColor: color,
+    pointBorderColor: '#04060f',
+    pointBorderWidth: 2,
+    fill: single,
+  };
 }
 
 function ensureHistoricalSeries(indices) {
@@ -1062,206 +1487,117 @@ function ensureHistoricalSeries(indices) {
   if (!historicalSeries) historicalSeries = {};
 }
 
+function clearMainTrendUi(message) {
+  if (dashboardCharts.line) { dashboardCharts.line.destroy(); dashboardCharts.line = null; }
+  const selector = document.getElementById('trendIndexSelector');
+  if (selector) selector.innerHTML = '';
+  const wrap = document.getElementById('trendKpis');
+  if (wrap) wrap.innerHTML = trendEmptyStateHtml('No historical data yet',
+    message || 'Run an analysis for this place and the trend charts will appear here.');
+  const note = document.getElementById('trendHistoryNote');
+  if (note) note.textContent = '';
+}
+
 function renderLineChart(indices) {
   const ctx = document.getElementById('lineChart');
   if (!ctx) return;
-
+  lastTrendIndices = indices;
   ensureHistoricalSeries(indices);
-  if (!Object.values(indices).some(index => Array.isArray(historicalSeries[index.key]) && historicalSeries[index.key].length)) {
-    const wrap = document.getElementById('trendKpis');
-    if (wrap) wrap.innerHTML = '<div class="analysis-empty-state"><span>Historical evidence</span><h3>Data unavailable</h3><p>The model has not returned validated historical series for this analysis.</p></div>';
+  ensureTrendRangeControls();
+  if (!trendSeriesKeys().length) {
+    clearMainTrendUi('The model has not returned validated historical series for this analysis.');
+    updateTrendNotes();
     return;
   }
-
-  // Default selection on first render: first 3
-  if (!selectedTrendKeys) {
-    selectedTrendKeys = new Set(Object.keys(indices).slice(0, 3));
-  }
-  document.querySelectorAll('[data-trend-days]').forEach(button => {
-    button.onclick = () => { selectedTrendDays = Number(button.dataset.trendDays); document.querySelectorAll('[data-trend-days]').forEach(item => item.classList.toggle('active', item === button)); drawTrendChart(ctx, indices); };
-  });
-
+  ensureTrendSelection();
   renderTrendSelector(indices);
+  updateTrendNotes();
   drawTrendChart(ctx, indices);
 }
 
+function trendChipsHtml(indices) {
+  ensureTrendSelection();
+  return trendSeriesKeys().map(key => {
+    const color = trendSeriesColor(key);
+    const active = selectedTrendKeys.has(key);
+    return '<button type="button" class="trend-chip' + (active ? ' active' : '') + '" data-trend-key="' +
+      escapeDashboardText(key) + '" style="--chip:' + color + '" aria-pressed="' + active +
+      '" title="' + escapeDashboardText(trendSeriesName(key, indices)) + '">' +
+      '<span class="chip-dot" style="background:' + color + '"></span>' +
+      escapeDashboardText(trendSeriesLabel(key)) + '</button>';
+  }).join('');
+}
 function renderTrendSelector(indices) {
   const wrap = document.getElementById('trendIndexSelector');
   if (!wrap) return;
-  wrap.innerHTML = Object.values(indices).map((idx, i) => {
-    const color = TREND_COLORS[i % TREND_COLORS.length];
-    const active = selectedTrendKeys.has(idx.key);
-    return `
-      <button class="trend-chip ${active ? 'active' : ''}"
-              data-trend-key="${idx.key}"
-              style="--chip:${color}"
-              title="${idx.name}">
-        <span class="chip-dot" style="background:${color}"></span>
-        ${idx.key}
-      </button>`;
-  }).join('');
-
-  wrap.querySelectorAll('.trend-chip').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const key = btn.dataset.trendKey;
-      if (selectedTrendKeys.has(key)) {
-        if (selectedTrendKeys.size <= 1) return; // keep at least one
-        selectedTrendKeys.delete(key);
-      } else {
-        selectedTrendKeys.add(key);
-      }
-      btn.classList.toggle('active');
-      drawTrendChart(document.getElementById('lineChart'), indices);
-    });
+  wrap.innerHTML = trendChipsHtml(indices || lastTrendIndices || {});
+  wrap.querySelectorAll('[data-trend-key]').forEach(btn => {
+    btn.addEventListener('click', () => toggleTrendKey(btn.dataset.trendKey));
   });
 }
 
 function drawTrendChart(ctx, indices) {
-  if (dashboardCharts.line) dashboardCharts.line.destroy();
-
-  const canvasCtx = ctx.getContext('2d');
-  const keys = Array.from(selectedTrendKeys);
+  if (!ctx) return;
+  if (dashboardCharts.line) { dashboardCharts.line.destroy(); dashboardCharts.line = null; }
+  ensureTrendSelection();
+  const keys = trendSeriesKeys().filter(k => selectedTrendKeys.has(k));
+  const { timestamps, aligned } = alignTrendSeries(keys);
+  const hasPoints = keys.some(k => aligned[k].some(v => v != null));
+  if (!keys.length || !hasPoints) {
+    const wrap = document.getElementById('trendKpis');
+    if (wrap) wrap.innerHTML = trendEmptyStateHtml('No points in ' + trendRangeLabel().toLowerCase(),
+      'The returned history has no points in this window. Choose a wider range (for example All) to see the full history.');
+    return;
+  }
+  if (typeof Chart === 'undefined') {
+    const wrap = document.getElementById('trendKpis');
+    if (wrap) wrap.innerHTML = trendEmptyStateHtml('Chart unavailable',
+      'The chart library did not load, so the trend cannot be drawn.');
+    renderTrendKpis(indices, keys);
+    return;
+  }
   const single = keys.length === 1;
-
-  const datasets = keys.map((key) => {
-    const color = TREND_COLORS[Object.keys(indices).indexOf(key) % TREND_COLORS.length];
-    // Vertical gradient fill (stronger when only one line is selected)
-    const grad = canvasCtx.createLinearGradient(0, 0, 0, ctx.height || 320);
-    grad.addColorStop(0, color + (single ? 'aa' : '55'));
-    grad.addColorStop(1, color + '00');
-    return {
-      label: key,
-      data: filteredTrendSeries(key).values,
-      borderColor: color,
-      backgroundColor: grad,
-      borderWidth: single ? 3 : 2.5,
-      tension: 0.4,
-      pointRadius: single ? 4 : 3,
-      pointHoverRadius: 8,
-      pointBackgroundColor: color,
-      pointBorderColor: '#04060f',
-      pointBorderWidth: 2,
-      fill: single, // area fill only when one line, otherwise too noisy
-    };
-  });
-
-  // Reference line at the average of last 12 months of selected indices
-  const allVals = keys.flatMap(k => filteredTrendSeries(k).values);
-  const refAvg = Math.round(allVals.reduce((a, b) => a + b, 0) / allVals.length);
-
+  const datasets = keys.map(key => trendDataset(key, aligned[key], indices, single));
   dashboardCharts.line = new Chart(ctx, {
     type: 'line',
-    data: { labels: filteredTrendSeries(keys[0]).timestamps.map(timestamp => Number.isFinite(Date.parse(timestamp)) ? new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : timestamp), datasets },
-    options: {
-      responsive: true,
-      maintainAspectRatio: true,
-      interaction: { mode: 'nearest', intersect: false },
+    data: { labels: timestamps.map(t => trendShortDateLabel(t)), datasets },
+    options: trendChartOptions(indices, timestamps, {
+      tooltipHint: '\nClick a line for detailed insights',
       onClick: (evt, items) => {
-        if (items.length) {
-          const ds = datasets[items[0].datasetIndex];
-          openTrendInsights(indices, ds.label);
-        } else {
-          openTrendInsights(indices, null);
-        }
+        if (items.length) openTrendInsights(indices, datasets[items[0].datasetIndex].trendKey);
+        else openTrendInsights(indices, null);
       },
       onHover: (evt, items) => {
-        if (evt?.native?.target) {
-          evt.native.target.style.cursor = items.length ? 'pointer' : 'default';
-        }
+        if (evt?.native?.target) evt.native.target.style.cursor = items.length ? 'pointer' : 'default';
       },
-      scales: {
-        y: {
-          beginAtZero: false,
-          suggestedMin: 40,
-          suggestedMax: 100,
-          ticks: { color: '#9ca3af', stepSize: 10 },
-          grid: { color: 'rgba(148, 163, 184, 0.10)' },
-          border: { color: 'rgba(148, 163, 184, 0.2)' },
-        },
-        x: {
-          ticks: { color: '#9ca3af', font: { size: 11, weight: '600' } },
-          grid: { display: false },
-          border: { color: 'rgba(148, 163, 184, 0.2)' },
-        },
-      },
-      plugins: {
-        legend: {
-          position: 'bottom',
-          labels: {
-            color: '#e5e7eb',
-            usePointStyle: true,
-            padding: 14,
-            font: { size: 12 },
-          },
-          onClick: (e, item, legend) => {
-            const ds = legend.chart.data.datasets[item.datasetIndex];
-            openTrendInsights(indices, ds.label);
-          },
-        },
-        tooltip: {
-          backgroundColor: 'rgba(5,8,22,0.95)',
-          borderColor: 'rgba(56,189,248,0.4)',
-          borderWidth: 1,
-          padding: 12,
-          titleFont: { size: 13, weight: '700' },
-          titleColor: '#7dd3fc',
-          callbacks: {
-            label: (c) => {
-              const name = indices[c.dataset.label]?.name || c.dataset.label;
-              return `  ${c.dataset.label} (${name}): ${c.parsed.y}`;
-            },
-            afterBody: () => '\nClick to open detailed insights',
-          },
-        },
-      },
-    },
-    plugins: [{
-      id: 'avgReferenceLine',
-      afterDraw(chart) {
-        const { ctx: c, chartArea: ca, scales: { y } } = chart;
-        if (!ca) return;
-        const yPos = y.getPixelForValue(refAvg);
-        c.save();
-        c.strokeStyle = 'rgba(168, 85, 247, 0.5)';
-        c.setLineDash([4, 4]);
-        c.lineWidth = 1;
-        c.beginPath();
-        c.moveTo(ca.left, yPos);
-        c.lineTo(ca.right, yPos);
-        c.stroke();
-        c.fillStyle = 'rgba(168, 85, 247, 0.85)';
-        c.font = '600 10px Inter, system-ui';
-        c.fillText(`avg ${refAvg}`, ca.right - 50, yPos - 4);
-        c.restore();
-      },
-    }],
+    }),
   });
-
   renderTrendKpis(indices, keys);
 }
 
+/* KPI cards for the selected range only — one card per selected
+ * series: latest, average, min/max and first→last change over
+ * exactly the window the chart is showing. */
 function renderTrendKpis(indices, keys) {
   const wrap = document.getElementById('trendKpis');
   if (!wrap) return;
-  // Compute best/worst trend over last 6 months
-  const stats = keys.map((k) => {
-    const s = historicalSeries[k];
-    const first = s[s.length - 6];
-    const last = s[s.length - 1];
-    return { key: k, delta: last - first, current: last };
-  });
-  const rising = stats.reduce((a, b) => (b.delta > a.delta ? b : a));
-  const falling = stats.reduce((a, b) => (b.delta < a.delta ? b : a));
-  const allAvg = Math.round(
-    keys.reduce((acc, k) => acc + historicalSeries[k].reduce((a, b) => a + b, 0), 0)
-    / (keys.length * 12)
-  );
-  wrap.innerHTML = `
-    <div class="kpi"><span class="kpi-k">Tracking</span><span class="kpi-v">${keys.length} ${keys.length === 1 ? 'index' : 'indices'}</span></div>
-    <div class="kpi"><span class="kpi-k">12-mo Avg</span><span class="kpi-v" style="color:${statusColor(allAvg)}">${allAvg}</span></div>
-    <div class="kpi"><span class="kpi-k">Best Trend</span><span class="kpi-v" style="color:#4ade80">${rising.key} ${rising.delta >= 0 ? '↗ +' : '↘ '}${rising.delta}</span></div>
-    <div class="kpi"><span class="kpi-k">Weakest Trend</span><span class="kpi-v" style="color:#f87171">${falling.key} ${falling.delta >= 0 ? '↗ +' : '↘ '}${falling.delta}</span></div>
-  `;
+  const cards = (keys || []).map(key => {
+    const kpi = computeRangeKpis(filteredTrendSeries(key).values);
+    if (!kpi) return '';
+    const color = trendSeriesColor(key);
+    const change = kpi.change == null ? '— (one point)' : formatChange(kpi.change) + ' pts';
+    const changeColor = kpi.change == null ? '#9ca3af' : (kpi.change >= 0 ? '#4ade80' : '#f87171');
+    return '<div class="kpi trend-kpi-card" title="' + escapeDashboardText(trendSeriesName(key, indices)) + '">' +
+      '<span class="kpi-k">' + escapeDashboardText(trendSeriesLabel(key)) + ' · ' + escapeDashboardText(trendRangeLabel()) + '</span>' +
+      '<span class="kpi-v" style="color:' + color + '">' + fmtTrendScore(kpi.latest) + '</span>' +
+      '<span class="kpi-sub" style="display:block;font-size:12px;opacity:.85;line-height:1.5">' +
+      'Latest · Avg ' + fmtTrendScore(kpi.average) + ' · Min ' + fmtTrendScore(kpi.min) + ' · Max ' + fmtTrendScore(kpi.max) +
+      '<br>Change first → last: <strong style="color:' + changeColor + '">' + change + '</strong>' +
+      ' (' + kpi.count + ' point' + (kpi.count === 1 ? '' : 's') + ')</span></div>';
+  }).filter(Boolean);
+  wrap.innerHTML = cards.length ? cards.join('')
+    : trendEmptyStateHtml('No points in ' + trendRangeLabel().toLowerCase(),
+        'Choose a wider range (for example All) to see KPIs for the full history.');
 }
 
 // ============================================================
@@ -1269,37 +1605,10 @@ function renderTrendKpis(indices, keys) {
 // dashboard (index-wise and component-wise). Every number comes
 // only from the validated model report; nothing is plotted that
 // the report does not contain. When there is no report yet, the
-// whole section shows an honest "awaiting model" state.
+// whole section shows an honest "awaiting model" state. The
+// range + series selection are the shared ones from above, so
+// these charts always show the same window as the main chart.
 // ============================================================
-let trendsIndexSelected = null; // Set<string> of index keys (+ HWI)
-let trendsCompSelected = null;  // component key (canonical id preferred)
-
-function historyChange(series) {
-  if (!Array.isArray(series) || series.length < 2) return null;
-  return series[series.length - 1] - series[series.length - 2];
-}
-function formatChange(change) {
-  if (change == null) return '—';
-  const rounded = Math.round(change * 10) / 10;
-  return (rounded >= 0 ? '+' : '') + rounded;
-}
-function trendDateLabel(ts) {
-  if (ts == null || ts === '') return '';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return String(ts);
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-}
-function historyCoverageNote(seriesMap, tsMap) {
-  const keys = Object.keys(seriesMap || {}).filter(k => (seriesMap[k] || []).length);
-  if (!keys.length) return 'No historical series was returned by the model.';
-  const points = keys.reduce((n, k) => n + (seriesMap[k] || []).length, 0);
-  const allTs = [];
-  keys.forEach(k => (tsMap[k] || []).forEach(t => { const ms = Date.parse(t); if (Number.isFinite(ms)) allTs.push(ms); }));
-  if (!allTs.length) return points + ' historical points, as returned by the model.';
-  const min = new Date(Math.min.apply(null, allTs));
-  const max = new Date(Math.max.apply(null, allTs));
-  return 'History covers ' + trendDateLabel(min.toISOString()) + ' → ' + trendDateLabel(max.toISOString()) + ' (' + points + ' points), as returned by the model.';
-}
 function destroyTrendsCharts() {
   ['lxCompare', 'lxTrendsIndex', 'lxTrendsComp'].forEach(k => {
     if (dashboardCharts[k]) { dashboardCharts[k].destroy(); dashboardCharts[k] = null; }
@@ -1308,7 +1617,6 @@ function destroyTrendsCharts() {
 
 function renderTrendsSection(report) {
   const section = document.getElementById('lxTrendsSection');
-  if (!section) return;
   const stateEl = document.getElementById('lxTrendsState');
   const compareBlock = document.getElementById('lxCompareBlock');
   const indexBlock = document.getElementById('lxTrendsIndexBlock');
@@ -1316,15 +1624,19 @@ function renderTrendsSection(report) {
   const indices = report && report.indices ? report.indices : null;
   const hasIndices = indices && Object.keys(indices).length > 0;
   if (!hasIndices) {
-    if (stateEl) stateEl.textContent = 'Awaiting model report — comparison and trend charts appear here after the first analysis. Nothing is plotted until the model returns evidence.';
+    if (stateEl) stateEl.textContent = 'Awaiting model report — comparison and trend charts appear here after the first analysis. Nothing is plotted until the model returns evidence. If this persists, re-run the analysis or check that the backend is reachable.';
     [compareBlock, indexBlock, compBlock].forEach(b => { if (b) b.classList.add('hidden'); });
     destroyTrendsCharts();
+    clearMainTrendUi('Awaiting model report for this place.');
     return;
   }
+  if (!section) return;
+  ensureTrendRangeControls();
   if (stateEl) {
     const q = report.data_quality || {};
     const coverage = q.coverage_pct ?? q.coverage ?? '—';
-    stateEl.textContent = 'Analysis ' + (report.analysis_id || '—') + ' · model ' + (report.model_version || '—') + ' · coverage ' + coverage + '% · ' + historyCoverageNote(historicalSeries, historicalTimestamps);
+    stateEl.textContent = 'Analysis ' + (report.analysis_id || '—') + ' · model ' + (report.model_version || '—') +
+      ' · coverage ' + coverage + '% · ' + historySourceNote();
   }
   if (compareBlock) compareBlock.classList.remove('hidden');
   if (indexBlock) indexBlock.classList.remove('hidden');
@@ -1338,45 +1650,44 @@ function renderTrendsSection(report) {
 function compareRow(key, name, score, target, series) {
   const change = historyChange(series);
   const status = statusFromScore(score);
-  return '<tr><td><strong>' + escapeDashboardText(key) + '</strong> — ' + escapeDashboardText(name) + '</td>' +
-    '<td><strong class="' + statusToClass(status) + '">' + score + '</strong></td>' +
+  return '<tr><td><strong>' + escapeDashboardText(trendSeriesLabel(key)) + '</strong> — ' + escapeDashboardText(name) + '</td>' +
+    '<td><strong class="' + statusToClass(status) + '">' + fmtTrendScore(score) + '</strong></td>' +
     '<td>' + (target == null ? '—' : target) + '</td>' +
     '<td class="' + (change == null ? '' : (change >= 0 ? 'normal' : 'high-alert')) + '">' + formatChange(change) + (change == null ? '' : ' pts') + '</td>' +
     '<td><span class="summary-pill ' + statusToClass(status) + '">' + escapeDashboardText(status) + '</span></td></tr>';
 }
-
+function compareItems(report) {
+  const items = [];
+  const overall = Number(report.overall?.score ?? report.overall_score);
+  if (Number.isFinite(overall)) items.push({ key: 'OVERALL', name: TREND_AGGREGATES.OVERALL.name, score: overall, target: null });
+  const hwi = Number(report.hwi?.score);
+  if (Number.isFinite(hwi)) items.push({ key: 'HWI', name: TREND_AGGREGATES.HWI.name, score: hwi, target: null });
+  urbanIndices.forEach(def => {
+    const v = report.indices[def.key];
+    if (v && Number.isFinite(Number(v.score))) {
+      items.push({ key: def.key, name: def.name, score: Number(v.score), target: Number(v.target ?? def.target) });
+    }
+  });
+  return items;
+}
 function renderCompareTable(report) {
   const body = document.getElementById('lxCompareTableBody');
   if (!body) return;
-  const rows = [];
-  urbanIndices.forEach(def => {
-    const v = report.indices[def.key];
-    if (!v || !Number.isFinite(Number(v.score))) return;
-    rows.push(compareRow(def.key, def.name, Number(v.score), Number(v.target ?? def.target), historicalSeries[def.key]));
-  });
-  const hwi = report.hwi;
-  if (hwi && Number.isFinite(Number(hwi.score))) {
-    rows.push(compareRow('HWI', 'Human Wellbeing Index', Number(hwi.score), null, historicalSeries.HWI));
-  }
-  body.innerHTML = rows.join('');
+  body.innerHTML = compareItems(report)
+    .map(i => compareRow(i.key, i.name, i.score, i.target, historicalSeries?.[i.key]))
+    .join('');
 }
 
 function renderCompareChart(report) {
   const ctx = document.getElementById('lxCompareChart');
   if (!ctx || typeof Chart === 'undefined') return;
   if (dashboardCharts.lxCompare) dashboardCharts.lxCompare.destroy();
-  const items = [];
-  urbanIndices.forEach(def => {
-    const v = report.indices[def.key];
-    if (v && Number.isFinite(Number(v.score))) items.push({ key: def.key, name: def.name, score: Number(v.score), target: Number(v.target ?? def.target) });
-  });
-  const hwi = report.hwi;
-  if (hwi && Number.isFinite(Number(hwi.score))) items.push({ key: 'HWI', name: 'Human Wellbeing Index', score: Number(hwi.score), target: null });
+  const items = compareItems(report);
   if (!items.length) return;
   dashboardCharts.lxCompare = new Chart(ctx, {
     type: 'bar',
     data: {
-      labels: items.map(i => i.key),
+      labels: items.map(i => trendSeriesLabel(i.key)),
       datasets: [
         { label: 'Current score', data: items.map(i => i.score), backgroundColor: items.map(i => statusColor(i.score)), borderWidth: 1 },
         { label: 'Target', data: items.map(i => i.target), backgroundColor: 'rgba(148, 163, 184, 0.35)', borderColor: '#94a3b8', borderWidth: 1, borderDash: [4, 4] }
@@ -1391,10 +1702,11 @@ function renderCompareChart(report) {
         const key = items[el.index]?.key;
         if (!key) return;
         if (key === 'HWI') { openIndexDetail('HWI', report.hwi); return; }
+        if (key === 'OVERALL') { openIndexDetail('OVERALL', report.overall); return; }
         openIndexDetail(key, report.indices[key]);
       },
       scales: {
-        y: { min: 0, max: 100, title: { display: true, text: 'Score (0–100)', color: '#9ca3af' }, ticks: { color: '#9ca3af' }, grid: { color: 'rgba(148, 163, 184, 0.10)' } },
+        y: { min: 0, max: 100, title: { display: true, text: 'Score (0–100)', color: '#9ca3af' }, ticks: { color: '#9ca3af', stepSize: 20 }, grid: { color: 'rgba(148, 163, 184, 0.10)' } },
         x: { ticks: { color: '#e5e7eb' }, grid: { display: false } }
       },
       plugins: {
@@ -1402,8 +1714,8 @@ function renderCompareChart(report) {
         tooltip: {
           backgroundColor: 'rgba(5, 8, 22, 0.95)',
           callbacks: {
-            title: tooltipItems => { const item = items[tooltipItems[0].dataIndex]; return item.key + ' — ' + item.name; },
-            label: ctx2 => ctx2.dataset.label + ': ' + ctx2.parsed.y
+            title: tooltipItems => { const item = items[tooltipItems[0].dataIndex]; return trendSeriesLabel(item.key) + ' — ' + item.name; },
+            label: ctx2 => ' ' + ctx2.dataset.label + ': ' + fmtTrendScore(ctx2.parsed.y) + ' / 100'
           }
         }
       }
@@ -1411,75 +1723,63 @@ function renderCompareChart(report) {
   });
 }
 
-function renderTrendsIndexBlock(report) {
+function renderTrendsIndexSelector() {
   const wrap = document.getElementById('lxTrendsIndexSelector');
-  const note = document.getElementById('lxTrendsIndexNote');
-  const keys = Object.keys(historicalSeries || {}).filter(k => (historicalSeries[k] || []).length);
-  if (!trendsIndexSelected || !trendsIndexSelected.size) {
-    trendsIndexSelected = new Set(keys.slice(0, 3));
-  }
-  trendsIndexSelected.forEach(k => { if (!keys.includes(k)) trendsIndexSelected.delete(k); });
-  if (!trendsIndexSelected.size && keys.length) trendsIndexSelected = new Set(keys.slice(0, 3));
-  if (wrap) {
-    wrap.innerHTML = keys.map((k, i) => {
-      const color = TREND_COLORS[i % TREND_COLORS.length];
-      const active = trendsIndexSelected.has(k);
-      return `<button class="trend-chip${active ? ' active' : ''}" data-lx-trend-key="${escapeDashboardText(k)}" style="--chip:${color}"><span class="chip-dot" style="background:${color}"></span>${escapeDashboardText(k)}</button>`;
-    }).join('');
-    wrap.querySelectorAll('[data-lx-trend-key]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const k = btn.dataset.lxTrendKey;
-        if (trendsIndexSelected.has(k)) {
-          if (trendsIndexSelected.size <= 1) return;
-          trendsIndexSelected.delete(k);
-        } else {
-          trendsIndexSelected.add(k);
-        }
-        btn.classList.toggle('active');
-        drawTrendsIndexChart(report);
-      });
-    });
-  }
-  if (note) note.textContent = keys.length ? historyCoverageNote(historicalSeries, historicalTimestamps) : 'The model did not return historical index series for this analysis.';
+  if (!wrap) return;
+  wrap.innerHTML = trendChipsHtml(lastTrendIndices || {});
+  wrap.querySelectorAll('[data-trend-key]').forEach(btn => {
+    btn.addEventListener('click', () => toggleTrendKey(btn.dataset.trendKey));
+  });
+}
+function renderTrendsIndexBlock(report) {
+  ensureTrendRangeControls();
+  ensureTrendSelection();
+  renderTrendsIndexSelector();
+  updateTrendNotes();
   drawTrendsIndexChart(report);
 }
 
 function drawTrendsIndexChart(report) {
   const ctx = document.getElementById('lxTrendsIndexChart');
-  if (!ctx || typeof Chart === 'undefined') return;
-  if (dashboardCharts.lxTrendsIndex) dashboardCharts.lxTrendsIndex.destroy();
-  const keys = Array.from(trendsIndexSelected || []);
-  if (!keys.length) return;
-  // The backend returns aligned series; the longest timestamp list is the x axis.
-  let labels = [];
-  keys.forEach(k => { const ts = historicalTimestamps[k] || []; if (ts.length > labels.length) labels = ts; });
+  if (!ctx) return;
+  if (dashboardCharts.lxTrendsIndex) { dashboardCharts.lxTrendsIndex.destroy(); dashboardCharts.lxTrendsIndex = null; }
+  ensureTrendSelection();
+  const keys = trendSeriesKeys().filter(k => selectedTrendKeys.has(k));
+  const note = document.getElementById('lxTrendsIndexNote');
+  if (!keys.length) {
+    if (note) note.textContent = 'The model did not return historical series for this analysis. Re-run the analysis, or check the backend connection, then try again.';
+    return;
+  }
+  const { timestamps, aligned } = alignTrendSeries(keys);
+  if (!keys.some(k => aligned[k].some(v => v != null))) {
+    if (note) note.textContent = 'No history points fall in ' + trendRangeLabel().toLowerCase() +
+      '. Choose a wider range (for example All). ' + historySourceNote();
+    return;
+  }
+  if (typeof Chart === 'undefined') {
+    if (note) note.textContent = 'The chart library did not load, so the trend cannot be drawn. ' + historySourceNote();
+    return;
+  }
+  updateTrendNotes();
+  const indices = report?.indices || lastTrendIndices || {};
   const datasets = [];
-  keys.forEach(k => {
-    const color = TREND_COLORS[Object.keys(historicalSeries).indexOf(k) % TREND_COLORS.length];
-    datasets.push({ label: k, data: historicalSeries[k], borderColor: color, backgroundColor: color + '22', borderWidth: 2.5, tension: 0.35, pointRadius: 3, pointBackgroundColor: color, fill: false });
-    const target = k === 'HWI'
-      ? null
-      : (report.indices[k] && Number(report.indices[k].target)) || (urbanIndices.find(d => d.key === k) || {}).target;
+  keys.forEach(key => {
+    datasets.push(trendDataset(key, aligned[key], indices, keys.length === 1));
+    const target = TREND_AGGREGATES[key] ? null
+      : (indices[key] && Number(indices[key].target)) || (urbanIndices.find(d => d.key === key) || {}).target;
     if (Number.isFinite(Number(target))) {
-      datasets.push({ label: k + ' target', data: historicalSeries[k].map(() => Number(target)), borderColor: color, borderDash: [6, 6], borderWidth: 1.5, pointRadius: 0, fill: false });
+      datasets.push({
+        label: trendSeriesLabel(key) + ' target', trendKey: key,
+        data: aligned[key].map(() => Number(target)),
+        borderColor: trendSeriesColor(key), borderDash: [6, 6], borderWidth: 1.5,
+        pointRadius: 0, pointHoverRadius: 0, fill: false,
+      });
     }
   });
   dashboardCharts.lxTrendsIndex = new Chart(ctx, {
     type: 'line',
-    data: { labels: labels.map(t => trendDateLabel(t)), datasets },
-    options: {
-      responsive: true,
-      maintainAspectRatio: true,
-      interaction: { mode: 'nearest', intersect: false },
-      scales: {
-        y: { min: 0, max: 100, title: { display: true, text: 'Score (0–100)', color: '#9ca3af' }, ticks: { color: '#9ca3af' }, grid: { color: 'rgba(148, 163, 184, 0.10)' } },
-        x: { title: { display: true, text: 'Date', color: '#9ca3af' }, ticks: { color: '#9ca3af' }, grid: { display: false } }
-      },
-      plugins: {
-        legend: { position: 'bottom', labels: { color: '#e5e7eb', usePointStyle: true } },
-        tooltip: { backgroundColor: 'rgba(5, 8, 22, 0.95)' }
-      }
-    }
+    data: { labels: timestamps.map(t => trendShortDateLabel(t)), datasets },
+    options: trendChartOptions(indices, timestamps, {}),
   });
 }
 
@@ -1512,10 +1812,18 @@ function collectReportComponents(report) {
       });
     });
   });
+  // Components the backend returned history for but that no index
+  // lists still deserve a chart entry — labelled by their own id.
+  Object.keys(historicalCompSeries || {}).forEach(key => {
+    if (!out.some(c => c.canonicalId === key || c.name === key || c.key === key)) {
+      out.push({ key, canonicalId: key, name: key, indexKey: '—', indexName: 'Component history',
+        score: null, unit: '', direction: '', weight: null, perf: null });
+    }
+  });
   return out;
 }
 function findCompSeries(comp) {
-  const candidates = [comp.canonicalId, comp.name].filter(Boolean);
+  const candidates = [comp.canonicalId, comp.name, comp.key].filter(Boolean);
   for (let i = 0; i < candidates.length; i++) {
     if (historicalCompSeries && historicalCompSeries[candidates[i]]) {
       return { key: candidates[i], values: historicalCompSeries[candidates[i]], timestamps: historicalCompTimestamps[candidates[i]] || [] };
@@ -1535,9 +1843,25 @@ function findCompForecast(report, comp) {
   }
   return null;
 }
+function compKindLabel(comp) {
+  const kind = componentHistoryKind([comp.canonicalId, comp.name, comp.key]);
+  if (kind === 'held-static') return 'Held static — latest value carried across the window (flat by construction, not measured change)';
+  if (kind === 'dynamic') return 'Dynamic — recomputed for each date';
+  return 'Not labelled by the backend (dynamic vs held static unknown)';
+}
 function renderCompDetail(comp, report) {
   const rows = [];
-  rows.push('<tr><td>Latest score</td><td>' + (comp.score == null ? 'Not returned' : '<strong>' + comp.score + '</strong> ' + escapeDashboardText(comp.unit || '')) + '</td></tr>');
+  rows.push('<tr><td>Latest score</td><td>' + (comp.score == null ? 'Not returned' : '<strong>' + fmtTrendScore(comp.score) + '</strong> ' + escapeDashboardText(comp.unit || '')) + '</td></tr>');
+  rows.push('<tr><td>History type</td><td>' + escapeDashboardText(compKindLabel(comp)) + '</td></tr>');
+  const s = findCompSeries(comp);
+  const filtered = filteredCompSeries(s);
+  const kpi = computeRangeKpis(filtered.values);
+  if (kpi) {
+    rows.push('<tr><td>' + escapeDashboardText(trendRangeLabel()) + '</td><td>Latest ' + fmtTrendScore(kpi.latest) +
+      ' · Avg ' + fmtTrendScore(kpi.average) + ' · Min ' + fmtTrendScore(kpi.min) + ' · Max ' + fmtTrendScore(kpi.max) +
+      ' · Change first → last ' + (kpi.change == null ? '— (one point)' : formatChange(kpi.change) + ' pts') +
+      ' (' + kpi.count + ' of ' + s.values.filter(v => v != null).length + ' returned points)</td></tr>');
+  }
   rows.push('<tr><td>Direction</td><td>' + escapeDashboardText(comp.direction || '—') + '</td></tr>');
   rows.push('<tr><td>Weight in ' + escapeDashboardText(comp.indexKey) + '</td><td>' + (comp.weight == null ? '—' : comp.weight + '%') + '</td></tr>');
   if (comp.perf) {
@@ -1551,25 +1875,29 @@ function renderCompDetail(comp, report) {
   }
   const fc = findCompForecast(report, comp);
   if (fc) rows.push('<tr><td>Forecast</td><td>' + escapeDashboardText(fc) + '</td></tr>');
-  const s = findCompSeries(comp);
-  const note = (!s || s.values.length < 2)
-    ? '<p class="tab-sub">No historical series for this component was returned by the model — the chart above is empty; the latest value and forecast (when returned) are shown here.</p>'
-    : '<p class="tab-sub">Historical series as returned by the model (' + s.values.length + ' points).</p>';
+  const note = !s
+    ? '<p class="tab-sub">No historical series for this component was returned by the model — the chart above is empty; the latest value and forecast (when returned) are shown here. Re-run the analysis if you expected history.</p>'
+    : (!kpi
+      ? '<p class="tab-sub">This component has returned history, but no points fall in ' + escapeDashboardText(trendRangeLabel().toLowerCase()) + ' — choose a wider range (for example All).</p>'
+      : '<p class="tab-sub">Historical series as returned by the model, showing ' + escapeDashboardText(trendRangeLabel().toLowerCase()) + '. ' + escapeDashboardText(compKindLabel(comp)) + '.</p>');
   return '<h4 class="sub-heading">' + escapeDashboardText((comp.canonicalId ? comp.canonicalId + ' · ' : '') + comp.name) + '</h4>' + note +
     '<div class="detail-table-wrap"><table class="detail-table"><tbody>' + rows.join('') + '</tbody></table></div>';
 }
 
 function renderTrendsCompBlock(report) {
+  ensureTrendRangeControls();
   const comps = collectReportComponents(report);
   const body = document.getElementById('lxCompareCompTableBody');
   if (body) {
     body.innerHTML = comps.map(c => {
       const s = findCompSeries(c);
-      const change = s ? historyChange(s.values) : null;
+      const change = s ? historyChange(filteredCompSeries(s).values) : null;
       const status = c.score == null ? 'Data unavailable' : statusFromScore(c.score);
-      return '<tr><td><strong>' + escapeDashboardText((c.canonicalId ? c.canonicalId + ' · ' : '') + c.name) + '</strong></td>' +
+      const kind = componentHistoryKind([c.canonicalId, c.name, c.key]);
+      return '<tr><td><strong>' + escapeDashboardText((c.canonicalId ? c.canonicalId + ' · ' : '') + c.name) + '</strong>' +
+        (kind ? ' <span class="summary-pill advisory">' + (kind === 'held-static' ? 'held static' : 'dynamic') + '</span>' : '') + '</td>' +
         '<td>' + escapeDashboardText(c.indexKey) + '</td>' +
-        '<td>' + (c.score == null ? '—' : '<strong class="' + statusToClass(status) + '">' + c.score + '</strong>') + '</td>' +
+        '<td>' + (c.score == null ? '—' : '<strong class="' + statusToClass(status) + '">' + fmtTrendScore(c.score) + '</strong>') + '</td>' +
         '<td class="' + (change == null ? '' : (change >= 0 ? 'normal' : 'high-alert')) + '">' + formatChange(change) + '</td>' +
         '<td><span class="summary-pill ' + statusToClass(status) + '">' + escapeDashboardText(status) + '</span></td>' +
         '<td>' + escapeDashboardText(c.unit || '—') + '</td></tr>';
@@ -1581,7 +1909,12 @@ function renderTrendsCompBlock(report) {
     comps.forEach(c => { (byIndex[c.indexKey] = byIndex[c.indexKey] || []).push(c); });
     select.innerHTML = Object.keys(byIndex).map(ik =>
       '<optgroup label="' + escapeDashboardText(ik) + ' — ' + escapeDashboardText(byIndex[ik][0].indexName) + '">' +
-      byIndex[ik].map(c => '<option value="' + escapeDashboardText(c.key) + '">' + escapeDashboardText((c.canonicalId ? c.canonicalId + ' · ' : '') + c.name) + '</option>').join('') +
+      byIndex[ik].map(c => {
+        const kind = componentHistoryKind([c.canonicalId, c.name, c.key]);
+        const suffix = kind === 'held-static' ? ' · held static' : (kind === 'dynamic' ? ' · dynamic' : '');
+        return '<option value="' + escapeDashboardText(c.key) + '">' +
+          escapeDashboardText((c.canonicalId ? c.canonicalId + ' · ' : '') + c.name + suffix) + '</option>';
+      }).join('') +
       '</optgroup>'
     ).join('');
     if (!trendsCompSelected || !comps.some(c => c.key === trendsCompSelected)) {
@@ -1594,9 +1927,10 @@ function renderTrendsCompBlock(report) {
   const note = document.getElementById('lxTrendsCompNote');
   if (note) {
     const withHist = comps.filter(c => findCompSeries(c)).length;
-    note.textContent = withHist
-      ? withHist + ' of ' + comps.length + ' components have a historical series in this report; the rest show their latest value and forecast below.'
-      : 'The model did not return per-component historical series for this analysis — latest values and forecasts are shown below.';
+    note.textContent = (withHist
+      ? withHist + ' of ' + comps.length + ' components have a historical series in this report; the rest show their latest value and forecast below. '
+      : 'The model did not return per-component historical series for this analysis — latest values and forecasts are shown below. Re-run the analysis, or check the backend connection, then try again. ')
+      + historySourceNote();
   }
   drawTrendsCompChart(report);
 }
@@ -1608,185 +1942,260 @@ function drawTrendsCompChart(report) {
   const comps = collectReportComponents(report);
   const comp = comps.find(c => c.key === trendsCompSelected) || comps[0];
   if (!comp) {
-    if (detail) detail.innerHTML = '<p class="tab-sub">No component selected.</p>';
+    if (detail) detail.innerHTML = trendEmptyStateHtml('No components returned',
+      'The model did not return per-component values for this analysis.');
     return;
   }
   if (detail) detail.innerHTML = renderCompDetail(comp, report);
   if (!ctx || typeof Chart === 'undefined') return;
   const s = findCompSeries(comp);
-  if (!s || s.values.length < 2) return; // no chart — the detail panel says so plainly
+  const filtered = filteredCompSeries(s);
+  if (!filtered.values.some(v => v != null)) return; // detail panel explains why, plainly
+  const kind = componentHistoryKind([comp.canonicalId, comp.name, comp.key]);
+  const held = kind === 'held-static';
+  const label = (comp.canonicalId || comp.name) + (held ? ' (held static)' : (kind === 'dynamic' ? ' (dynamic)' : ''));
+  const points = filtered.values.filter(v => v != null).length;
   dashboardCharts.lxTrendsComp = new Chart(ctx, {
     type: 'line',
     data: {
-      labels: s.timestamps.map(t => trendDateLabel(t)),
-      datasets: [{ label: (comp.canonicalId || comp.name), data: s.values, borderColor: '#38bdf8', backgroundColor: 'rgba(56, 189, 248, 0.15)', borderWidth: 2.5, tension: 0.35, pointRadius: 3, fill: true }]
+      labels: filtered.timestamps.map(t => trendShortDateLabel(t)),
+      datasets: [{
+        label,
+        trendKey: comp.canonicalId || comp.name,
+        data: filtered.values,
+        borderColor: held ? '#94a3b8' : '#38bdf8',
+        backgroundColor: held ? 'rgba(148, 163, 184, 0.12)' : 'rgba(56, 189, 248, 0.15)',
+        borderDash: held ? [6, 6] : undefined,
+        borderWidth: 2.5,
+        tension: 0.35,
+        spanGaps: false,
+        pointRadius: points > 60 ? 0 : (points > 30 ? 2 : 3),
+        pointHoverRadius: 7,
+        fill: true,
+      }]
     },
-    options: {
-      responsive: true,
-      maintainAspectRatio: true,
-      scales: {
-        y: { title: { display: true, text: comp.unit || 'Value', color: '#9ca3af' }, ticks: { color: '#9ca3af' }, grid: { color: 'rgba(148, 163, 184, 0.10)' } },
-        x: { title: { display: true, text: 'Date', color: '#9ca3af' }, ticks: { color: '#9ca3af' }, grid: { display: false } }
-      },
-      plugins: {
-        legend: { display: false },
-        tooltip: { backgroundColor: 'rgba(5, 8, 22, 0.95)' }
-      }
-    }
+    options: trendChartOptions({}, filtered.timestamps, { yTitle: 'Component score (0–100)' }),
   });
 }
 
 // ---- Trend Insights Modal ----
+// Everything here is computed on the selected range (7/30/90/All)
+// from the actual returned dates — no monthly or 6-month
+// assumptions, whatever cadence the backend history has.
+function trendCurrentScore(key, indices) {
+  const fromIndices = Number(indices?.[key]?.score);
+  if (Number.isFinite(fromIndices)) return fromIndices;
+  if (key === 'OVERALL') {
+    const v = Number(currentReport?.overall?.score ?? currentReport?.overall_score);
+    if (Number.isFinite(v)) return v;
+  }
+  if (key === 'HWI') {
+    const v = Number(currentReport?.hwi?.score);
+    if (Number.isFinite(v)) return v;
+  }
+  const kpi = computeRangeKpis(historicalSeries?.[key] || []);
+  return kpi ? kpi.latest : null;
+}
 function openTrendInsights(indices, focusKey) {
+  ensureTrendSelection();
   const keys = focusKey ? [focusKey] : Array.from(selectedTrendKeys);
   const title = focusKey
-    ? `${focusKey} — ${indices[focusKey]?.name || ''}`
-    : `Comparing ${keys.length} indices`;
-
-  document.getElementById('trendInsightsTitle').textContent = title;
-  document.getElementById('trendInsightsBody').innerHTML = renderTrendInsightsBody(indices, keys);
-
+    ? trendSeriesLabel(focusKey) + ' — ' + trendSeriesName(focusKey, indices)
+    : 'Comparing ' + keys.length + ' series · ' + trendRangeLabel();
+  const titleEl = document.getElementById('trendInsightsTitle');
+  const bodyEl = document.getElementById('trendInsightsBody');
   const modal = document.getElementById('trendInsightsModal');
+  if (!titleEl || !bodyEl || !modal) return;
+  titleEl.textContent = title;
+  bodyEl.innerHTML = renderTrendInsightsBody(indices || {}, keys);
   modal.classList.remove('hidden');
   document.body.style.overflow = 'hidden';
 }
 
 function closeTrendInsights() {
-  document.getElementById('trendInsightsModal').classList.add('hidden');
+  document.getElementById('trendInsightsModal')?.classList.add('hidden');
   document.body.style.overflow = '';
 }
 
 function renderTrendInsightsBody(indices, keys) {
-  // ----- summary tiles per index
+  const rangeLabel = trendRangeLabel();
   const summaryCards = keys.map((key) => {
-    const series = historicalSeries[key] || [];
-    const idx = indices[key];
-    const stats = computeSeriesStats(series);
-    const sClass = statusToClass(statusFromScore(idx.score));
-    const trendArrow = stats.deltaPct > 1 ? '↗' : stats.deltaPct < -1 ? '↘' : '→';
-    const trendClass = stats.deltaPct > 1 ? 'normal' : stats.deltaPct < -1 ? 'high-alert' : 'advisory';
+    const filtered = filteredTrendSeries(key);
+    const name = trendSeriesName(key, indices);
+    const score = trendCurrentScore(key, indices);
+    const stats = computeSeriesStats(filtered.values, filtered.timestamps);
+    if (!stats) {
+      return '<article class="trend-card"><header><h4>' + escapeDashboardText(name) +
+        ' <span class="trend-key">' + escapeDashboardText(trendSeriesLabel(key)) + '</span></h4></header>' +
+        trendEmptyStateHtml('No points in ' + rangeLabel.toLowerCase(),
+          'Choose a wider range (for example All) to see insights for the full history.') + '</article>';
+    }
+    const sClass = statusToClass(statusFromScore(score));
+    const trendArrow = stats.change > 0.5 ? '↗' : stats.change < -0.5 ? '↘' : '→';
+    const trendClass = stats.change > 0.5 ? 'normal' : stats.change < -0.5 ? 'high-alert' : 'advisory';
+    const dated = filtered.timestamps
+      .map((t, i) => ({ t, v: filtered.values[i] }))
+      .filter(p => p.v != null);
+    const stride = Math.max(1, Math.ceil(dated.length / 31));
+    const shown = dated.filter((_, i) => i % stride === 0 || i === dated.length - 1);
+    const idxLike = {
+      name,
+      category: indices?.[key]?.category || urbanIndices.find(d => d.key === key)?.category || 'Composite score',
+      score,
+    };
     return `
       <article class="trend-card">
         <header>
-          <h4>${idx.name} <span class="trend-key">${key}</span></h4>
-          <span class="summary-pill ${sClass}">${statusFromScore(idx.score)}</span>
+          <h4>${escapeDashboardText(name)} <span class="trend-key">${escapeDashboardText(trendSeriesLabel(key))}</span></h4>
+          <span class="summary-pill ${sClass}">${escapeDashboardText(statusFromScore(score))}</span>
         </header>
+        <p class="tab-sub">${escapeDashboardText(rangeLabel)} · ${stats.count} point${stats.count === 1 ? '' : 's'}${stats.firstDate ? ' · ' + escapeDashboardText(trendDateLabel(stats.firstDate)) + ' → ' + escapeDashboardText(trendDateLabel(stats.lastDate)) : ''}</p>
         <div class="trend-stats">
-          <div><span class="k">Current</span><span class="v ${sClass}">${idx.score}</span></div>
-          <div><span class="k">Average</span><span class="v">${stats.avg}</span></div>
-          <div><span class="k">Min / Max</span><span class="v">${stats.min} / ${stats.max}</span></div>
-          <div><span class="k">Volatility (σ)</span><span class="v">${stats.std}</span></div>
-          <div><span class="k">6-mo Δ</span><span class="v ${trendClass}">${trendArrow} ${stats.deltaPct >= 0 ? '+' : ''}${stats.deltaPct}%</span></div>
-          <div><span class="k">Trend Slope</span><span class="v ${trendClass}">${stats.slope >= 0 ? '+' : ''}${stats.slope}/mo</span></div>
+          <div><span class="k">Latest</span><span class="v ${sClass}">${fmtTrendScore(stats.latest)}</span></div>
+          <div><span class="k">Average</span><span class="v">${fmtTrendScore(stats.average)}</span></div>
+          <div><span class="k">Min / Max</span><span class="v">${fmtTrendScore(stats.min)} / ${fmtTrendScore(stats.max)}</span></div>
+          <div><span class="k">Volatility (σ)</span><span class="v">${fmtTrendScore(stats.std)}</span></div>
+          <div><span class="k">Change first → last</span><span class="v ${trendClass}">${trendArrow} ${formatChange(stats.change)} pts (${formatChange(stats.deltaPct)}%)</span></div>
+          <div><span class="k">Trend slope</span><span class="v ${trendClass}">${formatChange(stats.slope)} ${escapeDashboardText(stats.slopeUnit)}</span></div>
         </div>
 
-        <h5 class="sub-heading">AI Insights</h5>
+        <h5 class="sub-heading">Insights (${escapeDashboardText(rangeLabel.toLowerCase())})</h5>
         <ul class="insight-list">
-          ${buildInsightBullets(idx, stats).map(b => `<li>${b}</li>`).join('')}
+          ${buildInsightBullets(idxLike, stats, rangeLabel).map(b => `<li>${b}</li>`).join('')}
         </ul>
 
-        <h5 class="sub-heading">Monthly Breakdown</h5>
+        <h5 class="sub-heading">Points in range${stride > 1 ? ' (every ' + stride + 'th point shown)' : ''}</h5>
         <div class="detail-table-wrap">
           <table class="detail-table compact">
-            <thead><tr><th>Month</th>${TREND_MONTHS.map(m => `<th>${m}</th>`).join('')}</tr></thead>
+            <thead><tr><th>Date</th><th>Score</th><th>Change vs previous shown</th></tr></thead>
             <tbody>
-              <tr>
-                <td>Score</td>
-                ${series.map(v => `<td class="${statusToClass(statusFromScore(v))}"><strong>${v}</strong></td>`).join('')}
-              </tr>
+              ${shown.map((p, i) => `<tr>
+                <td>${escapeDashboardText(trendDateLabel(p.t) || '—')}</td>
+                <td class="${statusToClass(statusFromScore(p.v))}"><strong>${fmtTrendScore(p.v)}</strong></td>
+                <td>${i === 0 ? '—' : formatChange(p.v - shown[i - 1].v) + ' pts'}</td>
+              </tr>`).join('')}
             </tbody>
           </table>
         </div>
       </article>`;
   }).join('');
 
-  // ----- comparison block (only when multiple)
   let comparison = '';
   if (keys.length > 1) {
     const ranked = keys
-      .map(k => ({ key: k, score: indices[k].score, delta: computeSeriesStats(historicalSeries[k]).deltaPct }))
-      .sort((a, b) => b.score - a.score);
-    comparison = `
-      <h3 class="tab-heading" style="margin-top:24px">Comparison</h3>
+      .map(k => {
+        const filtered = filteredTrendSeries(k);
+        const stats = computeSeriesStats(filtered.values, filtered.timestamps);
+        return { key: k, name: trendSeriesName(k, indices), latest: stats?.latest ?? null, change: stats?.change ?? null };
+      })
+      .filter(r => r.latest != null)
+      .sort((a, b) => b.latest - a.latest);
+    if (ranked.length > 1) {
+      comparison = `
+      <h3 class="tab-heading" style="margin-top:24px">Comparison (${escapeDashboardText(rangeLabel.toLowerCase())})</h3>
       <div class="detail-table-wrap">
         <table class="detail-table">
-          <thead><tr><th>Rank</th><th>Index</th><th>Current</th><th>6-mo Δ</th></tr></thead>
+          <thead><tr><th>Rank</th><th>Series</th><th>Latest</th><th>Change first → last</th></tr></thead>
           <tbody>
             ${ranked.map((r, i) => `
               <tr>
                 <td>#${i + 1}</td>
-                <td><strong>${r.key}</strong> — ${indices[r.key].name}</td>
-                <td class="${statusToClass(statusFromScore(r.score))}"><strong>${r.score}</strong></td>
-                <td class="${r.delta >= 0 ? 'normal' : 'high-alert'}">${r.delta >= 0 ? '+' : ''}${r.delta}%</td>
+                <td><strong>${escapeDashboardText(trendSeriesLabel(r.key))}</strong> — ${escapeDashboardText(r.name)}</td>
+                <td class="${statusToClass(statusFromScore(r.latest))}"><strong>${fmtTrendScore(r.latest)}</strong></td>
+                <td class="${r.change == null ? '' : (r.change >= 0 ? 'normal' : 'high-alert')}">${r.change == null ? '—' : formatChange(r.change) + ' pts'}</td>
               </tr>`).join('')}
           </tbody>
         </table>
       </div>`;
+    }
   }
 
-  return `${summaryCards}${comparison}`;
+  return '<p class="tab-sub">' + escapeDashboardText(historySourceNote()) + '</p>' + summaryCards + comparison;
 }
 
-function computeSeriesStats(series) {
-  const n = series.length;
-  const avg = series.reduce((a, b) => a + b, 0) / n;
-  const min = Math.min(...series);
-  const max = Math.max(...series);
-  const variance = series.reduce((a, b) => a + (b - avg) ** 2, 0) / n;
-  const std = Math.sqrt(variance);
-  // linear regression slope (least squares)
-  const xs = series.map((_, i) => i);
-  const xMean = (n - 1) / 2;
-  const yMean = avg;
-  const num = xs.reduce((a, x, i) => a + (x - xMean) * (series[i] - yMean), 0);
+/* Stats over the given (already range-filtered) points. Slope is
+ * per day when real dates span time, otherwise per point — the
+ * unit is always returned alongside so it is never misread. */
+function computeSeriesStats(series, timestamps) {
+  const points = (series || [])
+    .map((v, i) => ({ v: v == null ? null : Number(v), t: timestamps?.[i] ?? null }))
+    .filter(p => p.v != null && Number.isFinite(p.v));
+  if (!points.length) return null;
+  const values = points.map(p => p.v);
+  const n = values.length;
+  const average = values.reduce((a, b) => a + b, 0) / n;
+  const variance = values.reduce((a, b) => a + (b - average) ** 2, 0) / n;
+  const datedMs = points.map(p => Date.parse(p.t));
+  const spanDays = datedMs.every(Number.isFinite) && n > 1
+    ? (datedMs[n - 1] - datedMs[0]) / 86400000 : 0;
+  const xs = spanDays > 0 ? datedMs.map(ms => (ms - datedMs[0]) / 86400000) : values.map((_, i) => i);
+  const xMean = xs.reduce((a, b) => a + b, 0) / n;
+  const num = xs.reduce((a, x, i) => a + (x - xMean) * (values[i] - average), 0);
   const den = xs.reduce((a, x) => a + (x - xMean) ** 2, 0);
-  const slope = den ? num / den : 0;
-  const first = series[0], last = series[n - 1];
-  const deltaPct = first ? ((last - first) / first) * 100 : 0;
+  const first = values[0];
+  const latest = values[n - 1];
   return {
-    avg: avg.toFixed(1),
-    min, max,
-    std: std.toFixed(1),
-    slope: slope.toFixed(2),
-    deltaPct: deltaPct.toFixed(1),
+    count: n,
+    first,
+    latest,
+    average,
+    min: Math.min(...values),
+    max: Math.max(...values),
+    std: Math.sqrt(variance),
+    slope: den ? num / den : 0,
+    slopeUnit: spanDays > 0 ? 'pts/day' : 'pts/point',
+    change: n > 1 ? latest - first : null,
+    deltaPct: first ? ((latest - first) / first) * 100 : 0,
+    firstDate: points[0].t,
+    lastDate: points[n - 1].t,
   };
 }
 
-function buildInsightBullets(idx, stats) {
+function buildInsightBullets(idx, stats, rangeLabel) {
   const bullets = [];
-  const slopeNum = parseFloat(stats.slope);
-  const dPct = parseFloat(stats.deltaPct);
-  const stdNum = parseFloat(stats.std);
+  const range = (rangeLabel || trendRangeLabel()).toLowerCase();
+  const slopePerDay = stats.slopeUnit === 'pts/day' ? stats.slope : null;
+  if (slopePerDay != null && Math.abs(slopePerDay) > 0.05) {
+    bullets.push(slopePerDay > 0
+      ? 'Improving over ' + escapeDashboardText(range) + ' — trend slope of <strong>' + formatChange(stats.slope) + ' pts/day</strong>.'
+      : 'Declining over ' + escapeDashboardText(range) + ' — losing about <strong>' + fmtTrendScore(Math.abs(stats.slope)) + ' pts/day</strong>; attention recommended.');
+  } else {
+    bullets.push('Broadly stable over ' + escapeDashboardText(range) + ' (slope ' + formatChange(stats.slope) + ' ' + escapeDashboardText(stats.slopeUnit) + '); minor fluctuations only.');
+  }
 
-  bullets.push(slopeNum > 0.5
-    ? `Steady improvement detected — trend slope of <strong>+${stats.slope}/month</strong> over the period.`
-    : slopeNum < -0.5
-      ? `Declining trajectory — losing about <strong>${Math.abs(slopeNum).toFixed(2)} points/month</strong>; attention recommended.`
-      : `Performance is broadly stable (slope ≈ 0); minor fluctuations only.`);
+  bullets.push(stats.std < 3
+    ? 'Low volatility (σ = ' + fmtTrendScore(stats.std) + ') in this window suggests steady conditions.'
+    : stats.std < 6
+      ? 'Moderate volatility (σ = ' + fmtTrendScore(stats.std) + ') in this window; some external drivers are influencing the score.'
+      : 'High volatility (σ = ' + fmtTrendScore(stats.std) + ') in this window; investigate seasonal or event-driven anomalies.');
 
-  bullets.push(stdNum < 3
-    ? `Low volatility (σ = ${stats.std}) suggests reliable, well-managed conditions.`
-    : stdNum < 6
-      ? `Moderate volatility (σ = ${stats.std}); some external drivers are influencing the index.`
-      : `High volatility (σ = ${stats.std}); investigate seasonal or event-driven anomalies.`);
+  const band = statusFromScore(idx.score);
+  bullets.push(idx.score == null
+    ? 'No current score was returned for this series.'
+    : 'Currently <strong>' + fmtTrendScore(idx.score) + ' / 100 (' + escapeDashboardText(band) + ')</strong> in ' +
+      escapeDashboardText(String(idx.category || 'this area').toLowerCase()) + '.');
 
-  bullets.push(idx.score >= 81
-    ? `Currently in the <strong>Normal</strong> band — sustain through ongoing investment in ${idx.category.toLowerCase()}.`
-    : idx.score >= 61
-      ? `In the <strong>Advisory</strong> band — targeted interventions can restore a Normal score.`
-      : idx.score >= 41
-        ? `<strong>Warning</strong> — prioritize the lowest-weight components for quickest gains.`
-        : idx.score >= 21
-          ? `<strong>High alert</strong> — recommend escalation to policy review and a dedicated task force.`
-          : `<strong>Critical alert</strong> — initiate immediate response and executive oversight.`);
-
-  bullets.push(dPct >= 3
-    ? `Net 6-month change of <strong>+${stats.deltaPct}%</strong> indicates current strategies are working.`
-    : dPct <= -3
-      ? `Net 6-month change of <strong>${stats.deltaPct}%</strong> — recent corrective actions have not yet reversed the trend.`
-      : `Net 6-month change of <strong>${stats.deltaPct}%</strong> — broadly flat; consider revisiting targets.`);
+  bullets.push(stats.change == null
+    ? 'Only one point falls in ' + escapeDashboardText(range) + ', so no first→last change can be computed — choose a wider range.'
+    : 'Net change over ' + escapeDashboardText(range) + ' is <strong>' + formatChange(stats.change) + ' pts (' +
+      formatChange(stats.deltaPct) + '%)</strong>, from ' + fmtTrendScore(stats.first) + ' to ' + fmtTrendScore(stats.latest) + '.');
 
   return bullets;
+}
+
+// Pure helpers exposed for Node unit tests; inert in the browser.
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    parseHistorySeries, setBackendHistory, trendSeriesKeys, ensureTrendSelection,
+    filterSeriesByRange, filteredTrendSeries, filteredCompSeries, computeRangeKpis,
+    computeSeriesStats, historySourceNote, componentHistoryKind, trendRangeLabel,
+    renderTrendKpis, renderTrendInsightsBody, drawTrendChart, drawTrendsIndexChart,
+    drawTrendsCompChart, setTrendRange,
+    getState: () => ({ historicalSeries, historicalTimestamps, historicalCompSeries, historicalMeta, selectedTrendKeys, selectedTrendDays }),
+    setSelectedTrendDays: d => { selectedTrendDays = d; },
+    setCurrentReport: r => { currentReport = r; },
+    setLastTrendIndices: i => { lastTrendIndices = i; },
+  };
 }
 
 // Wire trend insights modal events + opener button
@@ -1929,9 +2338,12 @@ function setLocation(lat, lng, displayName) {
 
   // Clear any previous model history before requesting the canonical location.
   historicalSeries = null;
+  historicalTimestamps = {};
   historicalCompSeries = null;
   historicalCompTimestamps = {};
+  historicalMeta = { source: null, note: null, dynamicComponents: [], heldStaticComponents: [] };
   currentReport = null;
+  selectedTrendKeys = null;
   trendsIndexSelected = null;
   trendsCompSelected = null;
   renderTrendsSection(null);

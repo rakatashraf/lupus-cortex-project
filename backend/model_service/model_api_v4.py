@@ -51,6 +51,16 @@ Values upgrade (fallback build):
   'extracted:<source>'), otherwise it stays median-conditioned and
   says so. See ../README.md for the interface.
 
+Historical Trends:
+  report.history is a real 90-day daily series ending at the analysis
+  date (capped at today), built in history.py from Open-Meteo archive
+  + air-quality daily means (dynamic C01-C06/C09/C10/C15, scored with
+  the same _score/CANONICAL_META/reference rows); all other components
+  are held_static at their current report score. Fetches run in
+  parallel with an ~8 s timeout (LUPUS_HISTORY_TIMEOUT_S) and payloads
+  are cached in-process per lat/lon/window; failure yields an empty
+  history with a note, never fabricated values.
+
 Environment:
   LUPUS_V4_MODELS_DIR     - directory with rf_model_{cid}.joblib (default: ./models)
   LUPUS_V4_PREPROC_STATS  - global_preprocess_stats.json (default: ./global_preprocess_stats.json)
@@ -86,6 +96,8 @@ from report_schema_v3 import (
     HWI_WEIGHTS, OVERALL_WEIGHTS, HWI_VERSION, SCORING_VERSION, score_label, report_skeleton, validate_report,
 )
 from index_detail import build_index_detail, build_hwi_detail, build_overall_detail
+from history import (DYNAMIC_COMPONENTS, build_history, empty_history,
+                     history_range)
 
 BASE = Path(os.environ.get("LUPUS_V4_BASE", ".") or ".")
 MODELS_DIR = Path(os.environ.get("LUPUS_V4_MODELS_DIR") or (BASE / "models"))
@@ -1351,6 +1363,38 @@ def _build_report(lat: float, lon: float, name: str, date: str,
         "values": [], "uncertainty": "not calibrated",
         "note": "Training data spans 2015–2025; long-term forecasts are not validated. See index_predictions for scenario-based outlooks.",
     }
+    # Historical Trends: real 90-day daily history (Open-Meteo archive +
+    # air quality, fetched server-side in parallel, ~8 s timeout,
+    # payload-cached per lat/lon/window). Dynamic components
+    # (C01-C06/C09/C10/C15) are scored with the same _score /
+    # CANONICAL_META / fixed-reference rows as the current report;
+    # every other component is held_static at its current score.
+    # Failure degrades to an empty history with a note — it must never
+    # sink the report or invent values. See history.py.
+    try:
+        _hist_timeout = float(os.environ.get("LUPUS_HISTORY_TIMEOUT_S", "8"))
+    except (TypeError, ValueError):
+        _hist_timeout = 8.0
+    try:
+        report["history"] = build_history(
+            lat, lon, date,
+            {cid: comps[cid].get("score") for cid in CANONICAL_COMPONENTS},
+            _score, CANONICAL_META, _load_ref(), INDEX_DEFS,
+            OVERALL_WEIGHTS, HWI_WEIGHTS, CANONICAL_COMPONENTS,
+            today=_today_dhaka().date(),
+            timeout=max(1.0, min(30.0, _hist_timeout)))
+    except Exception as e:  # noqa: BLE001 - history must not sink the report
+        _h_start, _h_end, _h_req, _h_capped = history_range(
+            date, _today_dhaka().date())
+        report["history"] = empty_history(
+            f"Historical trends unavailable ({type(e).__name__}: {e}); "
+            "no history was fabricated.",
+            {"start": _h_start.isoformat(), "end": _h_end.isoformat(),
+             "days": 90, "requested_end": _h_req.isoformat(),
+             "capped_to_today": _h_capped},
+            CANONICAL_COMPONENTS, INDICES,
+            [cid for cid in CANONICAL_COMPONENTS
+             if cid not in DYNAMIC_COMPONENTS])
     ck = _load_checkpoints() or {}
     master = ck.get("master", {}) if isinstance(ck, dict) else {}
     lstm_present, _lstm_missing = _lstm_inventory()
@@ -1377,7 +1421,11 @@ def _build_report(lat: float, lon: float, name: str, date: str,
     report["provenance"] = {
         "model_artifacts": artifacts,
         "data_sources": ["master 2015–2025 (30 components)",
-                         "fixed_reference_30.csv (32 canonical entries)"],
+                         "fixed_reference_30.csv (32 canonical entries)"]
+                        + (["Open-Meteo archive + air-quality daily history "
+                            "(90 days; dynamic C01-C06/C09/C10/C15, other "
+                            "components held static at current score)"]
+                           if report["history"].get("timestamps") else []),
         "limitations": report["data_quality"]["notes"] + [
             "Ensemble test evidence (§14b, R² 0.978) covers the 11 components with "
             "validation data on the common test set; the 7 no-validation components "
@@ -1459,6 +1507,17 @@ def _degraded_report(lat: float, lon: float, name: str, date: str,
     report["forecasts"] = {"horizon": "next 7 days (short-term only)",
                            "values": [], "uncertainty": "not calibrated",
                            "note": note}
+    # Same frontend history shape as a normal report, honestly empty.
+    _h_start, _h_end, _h_req, _h_capped = history_range(
+        date, _today_dhaka().date())
+    report["history"] = empty_history(
+        f"Historical trends unavailable: {note}",
+        {"start": _h_start.isoformat(), "end": _h_end.isoformat(),
+         "days": 90, "requested_end": _h_req.isoformat(),
+         "capped_to_today": _h_capped},
+        CANONICAL_COMPONENTS, INDICES,
+        [cid for cid in CANONICAL_COMPONENTS
+         if cid not in DYNAMIC_COMPONENTS])
     report["model_performance"] = dict(MODEL_PERFORMANCE)
     report["provenance"] = {"model_artifacts": {},
                             "data_sources": [],
